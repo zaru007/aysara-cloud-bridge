@@ -272,7 +272,7 @@ async function watchPortal(browser, platform, authPath, portalUrl) {
       } catch (_) {}
     });
 
-    await page.goto(portalUrl, { waitUntil: "domcontentloaded", timeout: 60000 });
+    await page.goto(portalUrl, { waitUntil: "commit", timeout: 45000 });
     const currentUrl = page.url();
     if (currentUrl.includes("login") || currentUrl.includes("signin")) {
       portalDiagnostics[platform] = {
@@ -345,6 +345,6 @@ async function watchPortal(browser, platform, authPath, portalUrl) {
     browser,
     "ZOMATO",
     path.join(__dirname, "../sessions/zomato-auth.json"),
-    "https://www.zomato.com/partners/onlineordering/orders"
+    "https://www.zomato.com/partners/onlineordering"
   );
 })();
