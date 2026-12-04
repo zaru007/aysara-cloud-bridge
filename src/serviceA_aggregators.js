@@ -109,7 +109,7 @@ async function watchPortal(browser, platform, authPath, portalUrl) {
   }
 
   console.log(`🚀 [${platform}] Starting 24x7 Headless Partner Watcher...`);
-  const context = await browser.newContext({ storageState: authPath });
+  const context = await browser.newContext({ storageState: authPath, userAgent: "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36" });
   const page = await context.newPage();
 
   page.on("response", async response => {
@@ -158,7 +158,7 @@ async function watchPortal(browser, platform, authPath, portalUrl) {
 (async () => {
   const browser = await chromium.launch({
     headless: true,
-    args: ["--no-sandbox", "--disable-dev-shm-usage"]
+    args: ["--no-sandbox", "--disable-dev-shm-usage", "--disable-http2", "--disable-blink-features=AutomationControlled"]
   });
 
   await watchPortal(
