@@ -330,7 +330,7 @@ async function watchPortal(browser, platform, authPath, portalUrl) {
 (async () => {
   const browser = await chromium.launch({
     headless: true,
-    args: ["--no-sandbox", "--disable-dev-shm-usage", "--disable-http2", "--disable-blink-features=AutomationControlled"]
+    proxy: { server: "socks5://127.0.0.1:40000" }, args: ["--no-sandbox", "--disable-dev-shm-usage", "--disable-http2", "--disable-blink-features=AutomationControlled"]
   });
 
   listenToPOSCommands();
