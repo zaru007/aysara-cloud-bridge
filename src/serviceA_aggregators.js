@@ -5,7 +5,6 @@ const { db, admin, OUTLET_ID } = require("./firebase");
 
 const processedOrderIds = new Set();
 
-// Smart Culinary English -> Tamil Dictionary for Kitchen KOT
 const TAMIL_MAP = [
   [/chicken\s*biryani/gi, "சிக்கன் பிரியாணி"],
   [/mutton\s*biryani/gi, "மட்டன் பிரியாணி"],
@@ -87,7 +86,6 @@ async function pushAggregatorOrderToPOS(platform, rawOrder) {
     createdAt: admin.firestore.FieldValue.serverTimestamp()
   });
 
-  // Trigger Mandatory Mode 2 Tamil Image KOT Print
   await db.collection("outlets").doc(OUTLET_ID).collection("print_queue").add({
     type: "KOT",
     printMode: "MODE_2_IMAGE_RASTER",
@@ -114,7 +112,6 @@ async function watchPortal(browser, platform, authPath, portalUrl) {
   const context = await browser.newContext({ storageState: authPath });
   const page = await context.newPage();
 
-  // Intercept live incoming order JSON responses from Swiggy / Zomato Partner APIs
   page.on("response", async response => {
     try {
       const url = response.url();
@@ -148,7 +145,6 @@ async function watchPortal(browser, platform, authPath, portalUrl) {
 
   await page.goto(portalUrl, { waitUntil: "domcontentloaded", timeout: 60000 });
 
-  // Gentle periodic keep-alive & session persistence
   setInterval(async () => {
     try {
       await context.storageState({ path: authPath });

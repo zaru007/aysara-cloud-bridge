@@ -14,7 +14,6 @@ async function reportHealthAndPreventIdle() {
     const hasZomato = fs.existsSync("./sessions/zomato-auth.json");
     const hasWhatsapp = fs.existsSync("./sessions/whatsapp-auth/creds.json");
 
-    // Light anti-idle compute + network heartbeat so Oracle never marks VM idle
     let checksum = 0;
     for (let i = 0; i < 250000; i++) checksum += Math.sqrt(i);
 
@@ -39,4 +38,4 @@ async function reportHealthAndPreventIdle() {
 }
 
 reportHealthAndPreventIdle();
-setInterval(reportHealthAndPreventIdle, 60000); // Every 1 minute
+setInterval(reportHealthAndPreventIdle, 60000);
