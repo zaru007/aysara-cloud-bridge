@@ -1,0 +1,16 @@
+{
+  "name": "aysara-cloud-bridge",
+  "version": "1.0.0",
+  "private": true,
+  "scripts": {
+    "start": "pm2 start ecosystem.config.js"
+  },
+  "dependencies": {
+    "@whiskeysockets/baileys": "^6.7.9",
+    "dotenv": "^16.4.5",
+    "firebase-admin": "^12.7.0",
+    "pino": "^9.5.0",
+    "playwright": "^1.49.0",
+    "qrcode-terminal": "^0.12.0"
+  }
+}
