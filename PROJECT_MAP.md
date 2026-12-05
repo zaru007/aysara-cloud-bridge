@@ -14,7 +14,7 @@
 | `aysara-service-b-whatsapp` | `/home/ubuntu/aysara-cloud-bridge/src/serviceB_whatsapp.js` | Baileys Session | WhatsApp Bot, Smart Knowledge Base, 5-Step Razorpay Confirmation |
 | `aysara-service-c-health` | `/home/ubuntu/aysara-cloud-bridge/src/serviceC_health.js` | System Monitor | Cloud Bridge Health & Heartbeat Monitor |
 | `aysara-mcp` | `/home/ubuntu/aysara-mcp/server.js` | `127.0.0.1:8787` (`/mcp`) | OAuth 2.1 MCP Bridge for Gemini (`run_shell`, `read_file`, `write_file`) |
-| `aysara-mcp-tunnel` | Cloudflared Quick Tunnel | `*.trycloudflare.com` | Public HTTPS tunnel exposing port `8787` |
+| `aysara-mcp-tunnel` | Cloudflared Quick Tunnel | `https://two-softball-runtime-citysearch.trycloudflare.com/mcp` | Public HTTPS tunnel exposing port `8787` |
 
 ---
 
