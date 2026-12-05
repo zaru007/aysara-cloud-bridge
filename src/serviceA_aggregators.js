@@ -5,7 +5,7 @@ const path = require("path");
 const { db, admin, OUTLET_ID } = require("./firebase");
 
 const processedOrderIds = new Set();
-const activePages = { SWIGGY: null };
+const activePages = { SWIGGY: null, SWIGGY_CONTEXT: null };
 const portalDiagnostics = {
   SWIGGY: { status: "INIT", storeOnline: false, storeStatusText: "Checking...", lastSync: null, lastError: null },
   ZOMATO: { status: "INIT", storeOnline: false, storeStatusText: "Session Expired", lastSync: null, lastError: null }
@@ -189,32 +189,62 @@ function extractOrdersRecursive(obj, found = []) {
   return found;
 }
 
+function getISTScheduleStatus() {
+  const nowIst = new Date(new Date().toLocaleString("en-US", { timeZone: "Asia/Kolkata" }));
+  const mins = nowIst.getHours() * 60 + nowIst.getMinutes();
+  const openMins = 18 * 60;  // 6:00 PM IST
+  const closeMins = 23 * 60; // 11:00 PM IST
+  const isWithinSchedule = mins >= openMins && mins < closeMins;
+  return {
+    isWithinSchedule,
+    storeOnline: isWithinSchedule,
+    storeStatusText: isWithinSchedule
+      ? "STORE ONLINE (6:00 PM - 11:00 PM)"
+      : "OFFLINE (Outside 6:00 PM - 11:00 PM Schedule)"
+  };
+}
+
+let zomatoPollerTimer = null;
+
 async function watchZomatoDirectApi(authPath) {
   if (!fs.existsSync(authPath)) {
-    portalDiagnostics.ZOMATO = { status: "DISCONNECTED", lastSync: new Date().toISOString(), lastError: "zomato-auth.json missing" };
+    portalDiagnostics.ZOMATO = { status: "DISCONNECTED", storeOnline: false, storeStatusText: "Disconnected", lastSync: new Date().toISOString(), lastError: "zomato-auth.json missing" };
     await syncDiagnosticsToFirestore();
     return;
   }
 
   const pollZomato = async () => {
+    if (!fs.existsSync(authPath)) {
+      portalDiagnostics.ZOMATO = { status: "DISCONNECTED", storeOnline: false, storeStatusText: "Disconnected", lastSync: new Date().toISOString(), lastError: "Logged out" };
+      await syncDiagnosticsToFirestore();
+      return;
+    }
     try {
       const res = zomatoWarpFetch(authPath, "https://www.zomato.com/webroutes/auth/init");
       if (res.status === 200 && !res.body.trim().startsWith("<")) {
+        const sched = getISTScheduleStatus();
         portalDiagnostics.ZOMATO = {
           status: "CONNECTED",
-          storeOnline: true,
-          storeStatusText: "STORE ONLINE",
+          storeOnline: sched.storeOnline,
+          storeStatusText: sched.storeStatusText,
           lastSync: new Date().toISOString(),
           lastError: null
         };
         try {
           const json = JSON.parse(res.body);
+          const bodyStr = JSON.stringify(json).toLowerCase();
+          if (bodyStr.includes("outside scheduled delivery time") || bodyStr.includes("outside_scheduled_delivery_time")) {
+            portalDiagnostics.ZOMATO.storeOnline = false;
+            portalDiagnostics.ZOMATO.storeStatusText = "OFFLINE (Outside Scheduled Delivery Time)";
+          }
           const orders = extractOrdersRecursive(json);
           for (const ord of orders) await pushAggregatorOrderToLedger("ZOMATO", ord);
         } catch (_) {}
       } else if (res.status === 401 || res.status === 403 || (res.status === 200 && res.body.trim().startsWith("<"))) {
         portalDiagnostics.ZOMATO = {
           status: "SESSION_EXPIRED",
+          storeOnline: false,
+          storeStatusText: "Session Expired",
           lastSync: new Date().toISOString(),
           lastError: `Zomato session expired (HTTP ${res.status}). Re-capture zomato-auth.json.`
         };
@@ -233,19 +263,49 @@ async function watchZomatoDirectApi(authPath) {
   };
 
   await pollZomato();
-  pushLog("ZOMATO", "INFO", `Direct WARP Cookie API Poller state: ${portalDiagnostics.ZOMATO.status}`);
-  setInterval(pollZomato, 15000);
+  pushLog("ZOMATO", "INFO", `Direct WARP Cookie API Poller state: ${portalDiagnostics.ZOMATO.status} (${portalDiagnostics.ZOMATO.storeStatusText || ""})`);
+  if (zomatoPollerTimer) clearInterval(zomatoPollerTimer);
+  zomatoPollerTimer = setInterval(pollZomato, 15000);
+}
+
+let sharedBrowser = null;
+let swiggyPollerTimer = null;
+
+async function safeGotoSwiggy(page, url, opts = { waitUntil: "domcontentloaded", timeout: 30000 }) {
+  for (let attempt = 1; attempt <= 3; attempt++) {
+    try {
+      return await page.goto(url, opts);
+    } catch (err) {
+      const msg = String(err.message || "");
+      if ((msg.includes("ERR_SOCKS_CONNECTION_FAILED") || msg.includes("ERR_CONNECTION_RESET") || msg.includes("Timeout")) && attempt < 3) {
+        pushLog("SWIGGY", "WARN", `Swiggy navigation retry ${attempt}/3 (${msg.split("\n")[0]})...`);
+        await page.waitForTimeout(1500 * attempt);
+        continue;
+      }
+      throw err;
+    }
+  }
 }
 
 async function watchSwiggyPortal(browser, authPath) {
+  if (browser) sharedBrowser = browser;
+  const activeBrowser = browser || sharedBrowser;
+  if (!activeBrowser) return;
+
   if (!fs.existsSync(authPath)) {
-    portalDiagnostics.SWIGGY = { status: "DISCONNECTED", lastSync: new Date().toISOString(), lastError: "swiggy-auth.json missing" };
+    portalDiagnostics.SWIGGY = { status: "DISCONNECTED", storeOnline: false, storeStatusText: "Disconnected", lastSync: new Date().toISOString(), lastError: "swiggy-auth.json missing" };
     await syncDiagnosticsToFirestore();
     return;
   }
 
   try {
-    const context = await browser.newContext({
+    if (activePages.SWIGGY_CONTEXT) {
+      await activePages.SWIGGY_CONTEXT.close().catch(() => {});
+      activePages.SWIGGY_CONTEXT = null;
+      activePages.SWIGGY = null;
+    }
+
+    const context = await activeBrowser.newContext({
       storageState: authPath,
       userAgent: "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/125.0.0.0 Safari/537.36",
       viewport: { width: 1366, height: 768 },
@@ -253,6 +313,7 @@ async function watchSwiggyPortal(browser, authPath) {
       timezoneId: "Asia/Kolkata"
     });
     const page = await context.newPage();
+    activePages.SWIGGY_CONTEXT = context;
     activePages.SWIGGY = page;
 
     page.on("response", async response => {
@@ -280,36 +341,44 @@ async function watchSwiggyPortal(browser, authPath) {
       } catch (_) {}
     });
 
-    await page.goto("https://partner.swiggy.com/orders", { waitUntil: "commit", timeout: 45000 });
+    await safeGotoSwiggy(page, "https://partner.swiggy.com/orders", { waitUntil: "commit", timeout: 45000 });
     await page.waitForTimeout(4000);
 
     const nowUrl = page.url();
+    const isExpired = nowUrl.includes("login") || nowUrl.includes("signin");
+    const sched = getISTScheduleStatus();
     portalDiagnostics.SWIGGY = {
-      status: (nowUrl.includes("login") || nowUrl.includes("signin")) ? "SESSION_EXPIRED" : "CONNECTED",
+      status: isExpired ? "SESSION_EXPIRED" : "CONNECTED",
+      storeOnline: isExpired ? false : (portalDiagnostics.SWIGGY.storeOnline ?? sched.storeOnline),
+      storeStatusText: isExpired ? "Session Expired" : (portalDiagnostics.SWIGGY.storeStatusText && portalDiagnostics.SWIGGY.storeStatusText !== "Checking..." ? portalDiagnostics.SWIGGY.storeStatusText : sched.storeStatusText),
       lastSync: new Date().toISOString(),
-      lastError: (nowUrl.includes("login") || nowUrl.includes("signin")) ? "Swiggy session expired." : null
+      lastError: isExpired ? "Swiggy session expired." : null
     };
     await syncDiagnosticsToFirestore();
     pushLog("SWIGGY", "INFO", `Partner Watcher state: ${portalDiagnostics.SWIGGY.status}`);
 
-    setInterval(async () => {
+    if (swiggyPollerTimer) clearInterval(swiggyPollerTimer);
+    swiggyPollerTimer = setInterval(async () => {
+      if (!fs.existsSync(authPath)) return;
       try {
         await context.storageState({ path: authPath });
         await page.evaluate(() => window.dispatchEvent(new Event("focus")));
         const u = page.url();
+        const exp = u.includes("login") || u.includes("signin");
         portalDiagnostics.SWIGGY = {
-          status: (u.includes("login") || u.includes("signin")) ? "SESSION_EXPIRED" : "CONNECTED",
+          ...portalDiagnostics.SWIGGY,
+          status: exp ? "SESSION_EXPIRED" : "CONNECTED",
           lastSync: new Date().toISOString(),
-          lastError: (u.includes("login") || u.includes("signin")) ? "Swiggy session expired." : null
+          lastError: exp ? "Swiggy session expired." : null
         };
         await syncDiagnosticsToFirestore();
       } catch (e) {
-        portalDiagnostics.SWIGGY = { status: "ERROR", lastSync: new Date().toISOString(), lastError: e.message };
+        portalDiagnostics.SWIGGY = { ...portalDiagnostics.SWIGGY, status: "ERROR", lastSync: new Date().toISOString(), lastError: e.message };
         await syncDiagnosticsToFirestore();
       }
     }, 30000);
   } catch (err) {
-    portalDiagnostics.SWIGGY = { status: "ERROR", lastSync: new Date().toISOString(), lastError: err.message };
+    portalDiagnostics.SWIGGY = { status: "ERROR", storeOnline: false, storeStatusText: "Connection Error", lastSync: new Date().toISOString(), lastError: err.message };
     await syncDiagnosticsToFirestore();
   }
 }
@@ -477,6 +546,40 @@ async function pullPlatformCatalog(platform) {
         }
       } catch (_) {}
     }
+    if (collected.length === 0) {
+      const menuCol = db.collection("outlets").doc(OUTLET_ID).collection("aggregator_menu");
+      const fallbackSnap = await menuCol.where("platform", "in", ["SWIGGY", "BOTH"]).get();
+      if (!fallbackSnap.empty) {
+        fallbackSnap.forEach(doc => {
+          const d = doc.data();
+          if (d.name && !collected.some(x => x.name.toLowerCase() === d.name.toLowerCase())) {
+            collected.push({
+              name: d.name,
+              category: d.category || "Mains",
+              basePrice: Number(d.basePrice || 0),
+              inStock: d.inStock !== false,
+              dietaryType: d.dietaryType || "Non-Veg",
+              description: d.description || ""
+            });
+          }
+        });
+      } else {
+        const localSnap = await db.collection("outlets").doc(OUTLET_ID).collection("menuItems").get();
+        localSnap.forEach(doc => {
+          const d = doc.data();
+          if (d.name && !collected.some(x => x.name.toLowerCase() === d.name.toLowerCase())) {
+            collected.push({
+              name: d.name,
+              category: d.category || "Mains",
+              basePrice: Number(d.price || d.basePrice || 0),
+              inStock: d.inStock !== false,
+              dietaryType: d.isVeg ? "Veg" : "Non-Veg",
+              description: d.description || ""
+            });
+          }
+        });
+      }
+    }
   } else if (platform === "SWIGGY") {
     const page = activePages.SWIGGY;
     if (!page || portalDiagnostics.SWIGGY.status !== "CONNECTED") throw new Error("SWIGGY_NOT_CONNECTED");
@@ -493,7 +596,7 @@ async function pullPlatformCatalog(platform) {
     };
     page.on("response", onResp);
     try {
-      await page.goto("https://partner.swiggy.com/food/orders", { waitUntil: "domcontentloaded", timeout: 25000 }).catch(() => {});
+      await safeGotoSwiggy(page, "https://partner.swiggy.com/food/orders", { waitUntil: "domcontentloaded", timeout: 25000 }).catch(() => {});
       const menuBtn = page.locator("text=MENU").first();
       await menuBtn.waitFor({ state: "visible", timeout: 15000 }).catch(() => {});
       await menuBtn.click().catch(() => {});
@@ -517,7 +620,7 @@ async function pullPlatformCatalog(platform) {
       }
     } finally {
       page.off("response", onResp);
-      await page.goto("https://partner.swiggy.com/food/orders", { waitUntil: "commit", timeout: 20000 }).catch(() => {});
+      await safeGotoSwiggy(page, "https://partner.swiggy.com/food/orders", { waitUntil: "commit", timeout: 20000 }).catch(() => {});
     }
   }
   return await saveSyncedCatalogToFirestore(platform, collected);
@@ -622,7 +725,19 @@ async function executePortalCommand(cmdDoc) {
           results.SWIGGY = portalDiagnostics.SWIGGY.lastError || "SWIGGY_NOT_CONNECTED";
           continue;
         }
-        if (cmd.action === "ACCEPT_ORDER") {
+        if (cmd.action === "SYNC_STORE") {
+          await safeGotoSwiggy(page, "https://partner.swiggy.com/orders", { waitUntil: "commit", timeout: 30000 });
+          await page.waitForTimeout(2000);
+          results.SWIGGY = "APPLIED_SYNC_STORE";
+        } else if (cmd.action === "STORE_ONLINE_TOGGLE" || cmd.action === "SET_STORE_STATUS" || cmd.action === "TOGGLE_STORE") {
+          const isOpen = cmd.inStock === true || cmd.isOpen === true || cmd.status === "OPEN";
+          const toggleBtn = page.locator(`button:has-text("${isOpen ? "Online" : "Offline"}"), [role="switch"]`).first();
+          if (await toggleBtn.isVisible({ timeout: 2500 }).catch(() => false)) await toggleBtn.click();
+          portalDiagnostics.SWIGGY.storeOnline = isOpen;
+          portalDiagnostics.SWIGGY.storeStatusText = isOpen ? "STORE ONLINE" : "STORE OFFLINE";
+          await syncDiagnosticsToFirestore();
+          results.SWIGGY = isOpen ? "STORE_ONLINE" : "STORE_OFFLINE";
+        } else if (cmd.action === "ACCEPT_ORDER") {
           const btn = page.locator(`button:has-text("Accept"), button:has-text("Confirm")`).first();
           if (await btn.isVisible({ timeout: 2500 }).catch(() => false)) await btn.click();
           results.SWIGGY = `ACCEPTED_${cmd.prepTimeMins || 20}M`;
@@ -672,6 +787,7 @@ function listenToPOSCommands() {
     proxy: { server: "socks5://127.0.0.1:40000" },
     args: ["--no-sandbox", "--disable-dev-shm-usage", "--disable-http2", "--disable-blink-features=AutomationControlled"]
   });
+  sharedBrowser = browser;
 
   listenToPOSCommands();
   await watchZomatoDirectApi(path.join(__dirname, "../sessions/zomato-auth.json"));
@@ -742,6 +858,28 @@ async function handleZomatoOtpFlow(docRef, data) {
   console.log("[ZOMATO_OTP_API] Action:", action, data.phone || "");
 
   try {
+    if (action === "LOGOUT") {
+      const authPath = path.join(__dirname, "../sessions/zomato-auth.json");
+      try { if (fs.existsSync(authPath)) fs.unlinkSync(authPath); } catch (_) {}
+      try { if (fs.existsSync(zomatoOtpSession.cookieFile)) fs.unlinkSync(zomatoOtpSession.cookieFile); } catch (_) {}
+      zomatoOtpSession.csrf = "";
+      portalDiagnostics.ZOMATO = {
+        status: "DISCONNECTED",
+        storeOnline: false,
+        storeStatusText: "Disconnected",
+        lastSync: new Date().toISOString(),
+        lastError: "Logged out by POS"
+      };
+      await syncDiagnosticsToFirestore();
+      pushLog("ZOMATO", "INFO", "Logged out Zomato Partner & cleared zomato-auth.json");
+      await docRef.set({
+        state: "DISCONNECTED",
+        message: "Zomato Partner Disconnected.",
+        processed: true
+      }, { merge: true });
+      return;
+    }
+
     if (action === "SEND_OTP" || action === "RESEND_OTP") {
       const phone = String(data.phone || zomatoOtpSession.phone || "9025047472").replace(/\D/g, "").slice(-10);
       await docRef.set({
@@ -812,7 +950,6 @@ async function handleZomatoOtpFlow(docRef, data) {
       try { parsed = JSON.parse(rawVerify); } catch (_) {}
 
       if (parsed.success || parsed.status === true || rawVerify.includes('"zat"')) {
-        // Complete OAuth2 exchange to acquire 'zat' cookie and warm up partner portal session
         try {
           zomatoAuthCurl("https://accounts.zomato.com/oauth2/auth?client_id=5278042525124903&response_type=code&redirect_uri=https://www.zomato.com/zoauth/callback&scope=openid+profile+email", "GET", null, true);
           zomatoAuthCurl("https://www.zomato.com/zoauth/callback", "GET", null, true);
@@ -831,7 +968,7 @@ async function handleZomatoOtpFlow(docRef, data) {
           processed: true
         }, { merge: true });
 
-        if (typeof checkZomatoDirectApi === "function") await checkZomatoDirectApi();
+        await watchZomatoDirectApi(authPath);
       } else {
         const errMsg = parsed.message || "Invalid or expired OTP. Try again.";
         pushLog("ZOMATO", "WARN", `Verify OTP failed: ${errMsg}`);
@@ -860,4 +997,190 @@ async function handleZomatoOtpFlow(docRef, data) {
   docRef.onSnapshot((snap) => {
     if (snap.exists) handleZomatoOtpFlow(docRef, snap.data());
   }, (err) => console.error("[ZOMATO_OTP_SNAP_ERR]", err.message));
+})();
+
+// === INTERACTIVE POS OTP LOGIN & LOGOUT ENGINE (SWIGGY) ===
+let swiggyOtpSession = {
+  context: null,
+  page: null,
+  phone: "9025047472",
+  createdAt: 0
+};
+
+async function handleSwiggyOtpFlow(docRef, data) {
+  const action = data && data.action;
+  if (!action || data.processed) return;
+
+  console.log("[SWIGGY_OTP_API] Action:", action, data.phone || "");
+
+  try {
+    if (action === "LOGOUT") {
+      const authPath = path.join(__dirname, "../sessions/swiggy-auth.json");
+      try { if (fs.existsSync(authPath)) fs.unlinkSync(authPath); } catch (_) {}
+      try {
+        if (swiggyOtpSession.context) await swiggyOtpSession.context.close();
+        swiggyOtpSession.context = null;
+        swiggyOtpSession.page = null;
+      } catch (_) {}
+      try {
+        if (activePages.SWIGGY_CONTEXT) await activePages.SWIGGY_CONTEXT.close();
+        activePages.SWIGGY_CONTEXT = null;
+        activePages.SWIGGY = null;
+      } catch (_) {}
+      portalDiagnostics.SWIGGY = {
+        status: "DISCONNECTED",
+        storeOnline: false,
+        storeStatusText: "Disconnected",
+        lastSync: new Date().toISOString(),
+        lastError: "Logged out by POS"
+      };
+      await syncDiagnosticsToFirestore();
+      pushLog("SWIGGY", "INFO", "Logged out Swiggy Partner & cleared swiggy-auth.json");
+      await docRef.set({
+        state: "DISCONNECTED",
+        message: "Swiggy Partner Disconnected.",
+        processed: true
+      }, { merge: true });
+      return;
+    }
+
+    if (action === "SEND_OTP" || action === "RESEND_OTP") {
+      const phone = String(data.phone || swiggyOtpSession.phone || "9025047472").replace(/\D/g, "").slice(-10);
+      await docRef.set({
+        state: "SENDING_OTP",
+        message: action === "RESEND_OTP" ? "Resending Swiggy OTP..." : "Opening Swiggy Partner Login...",
+        processed: true
+      }, { merge: true });
+
+      if (!sharedBrowser) throw new Error("Browser instance not ready");
+
+      if (action === "RESEND_OTP" && swiggyOtpSession.page) {
+        const resendBtn = swiggyOtpSession.page.locator('button:has-text("Resend"), a:has-text("Resend"), span:has-text("Resend")').first();
+        if (await resendBtn.isVisible({ timeout: 3000 }).catch(() => false)) {
+          await resendBtn.click();
+          pushLog("SWIGGY", "INFO", `Resent OTP to +91-${phone}`);
+          await docRef.set({ state: "OTP_SENT", message: "Swiggy OTP resent! Enter 6-digit code.", processed: true }, { merge: true });
+          return;
+        }
+      }
+
+      if (swiggyOtpSession.context) {
+        await swiggyOtpSession.context.close().catch(() => {});
+        swiggyOtpSession.context = null;
+        swiggyOtpSession.page = null;
+      }
+
+      const ctx = await sharedBrowser.newContext({
+        userAgent: "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/125.0.0.0 Safari/537.36",
+        viewport: { width: 1366, height: 768 },
+        locale: "en-IN",
+        timezoneId: "Asia/Kolkata"
+      });
+      const page = await ctx.newPage();
+      swiggyOtpSession.context = ctx;
+      swiggyOtpSession.page = page;
+      swiggyOtpSession.phone = phone;
+      swiggyOtpSession.createdAt = Date.now();
+
+      await safeGotoSwiggy(page, "https://partner.swiggy.com/login", { waitUntil: "domcontentloaded", timeout: 30000 });
+      await page.waitForTimeout(2000);
+
+      const phoneInput = page.locator('input[type="tel"], input[name*="phone" i], input[name*="mobile" i], input[placeholder*="mobile" i], input[placeholder*="phone" i], input[type="text"]').first();
+      await phoneInput.waitFor({ state: "visible", timeout: 12000 });
+      await phoneInput.fill(phone);
+
+      const submitBtn = page.locator('button[type="submit"], button:has-text("Send OTP"), button:has-text("Continue"), button:has-text("Login"), button:has-text("Get OTP")').first();
+      if (await submitBtn.isVisible({ timeout: 3000 }).catch(() => false)) {
+        await submitBtn.click();
+      } else {
+        await phoneInput.press("Enter");
+      }
+
+      await page.waitForTimeout(2500);
+      pushLog("SWIGGY", "INFO", `OTP requested for +91-${phone}`);
+      await docRef.set({
+        state: "OTP_SENT",
+        message: "OTP sent to your mobile! Enter Swiggy OTP code.",
+        processed: true
+      }, { merge: true });
+    }
+    else if (action === "VERIFY_OTP") {
+      const otp = String(data.otp || "").replace(/\D/g, "");
+      if (!otp || otp.length < 4) {
+        await docRef.set({ state: "WRONG_OTP", message: "Please enter a valid OTP.", processed: true }, { merge: true });
+        return;
+      }
+
+      if (!swiggyOtpSession.page) {
+        await docRef.set({ state: "ERROR", message: "Session expired. Click Send OTP again.", processed: true }, { merge: true });
+        return;
+      }
+
+      await docRef.set({ state: "VERIFYING", message: "Verifying OTP with Swiggy...", processed: true }, { merge: true });
+
+      const page = swiggyOtpSession.page;
+      const otpInputs = page.locator('input[type="tel"], input[type="number"], input[autocomplete="one-time-code"], input[name*="otp" i], input[placeholder*="otp" i], input[maxlength="1"]');
+      const count = await otpInputs.count();
+
+      if (count >= 4 && count <= 6) {
+        for (let i = 0; i < Math.min(count, otp.length); i++) {
+          await otpInputs.nth(i).fill(otp[i]);
+        }
+      } else {
+        const singleOtp = page.locator('input[name*="otp" i], input[placeholder*="otp" i], input[type="tel"], input[type="text"]').last();
+        await singleOtp.fill(otp);
+      }
+
+      const verifyBtn = page.locator('button[type="submit"], button:has-text("Verify"), button:has-text("Submit"), button:has-text("Login"), button:has-text("Continue")').first();
+      if (await verifyBtn.isVisible({ timeout: 2500 }).catch(() => false)) {
+        await verifyBtn.click();
+      } else {
+        await page.keyboard.press("Enter");
+      }
+
+      await page.waitForTimeout(4500);
+      const afterUrl = page.url();
+
+      if (!afterUrl.includes("login") && !afterUrl.includes("signin")) {
+        const authPath = path.join(__dirname, "../sessions/swiggy-auth.json");
+        await swiggyOtpSession.context.storageState({ path: authPath });
+        await swiggyOtpSession.context.close().catch(() => {});
+        swiggyOtpSession.context = null;
+        swiggyOtpSession.page = null;
+
+        pushLog("SWIGGY", "INFO", "OTP Verified! Saved session to swiggy-auth.json");
+        await docRef.set({
+          state: "SUCCESS",
+          message: "Swiggy Partner Connected!",
+          processed: true
+        }, { merge: true });
+
+        await watchSwiggyPortal(sharedBrowser, authPath);
+      } else {
+        pushLog("SWIGGY", "WARN", "Swiggy OTP verification failed or invalid OTP");
+        await docRef.set({
+          state: "WRONG_OTP",
+          message: "Invalid or expired Swiggy OTP. Try again.",
+          processed: true
+        }, { merge: true });
+      }
+    }
+  } catch (err) {
+    console.error("[SWIGGY_OTP_API_ERR]", err.message);
+    await docRef.set({
+      state: "ERROR",
+      message: String(err.message || "Swiggy OTP Error").slice(0, 150),
+      processed: true
+    }, { merge: true });
+  }
+}
+
+(function startSwiggyOtpListener() {
+  const targetOutlet = OUTLET_ID;
+  console.log("[SWIGGY_OTP_LISTENER_ACTIVE] Playwright WARP Mode -> outlets/" + targetOutlet + "/aggregator_auth_sessions/SWIGGY");
+  const docRef = db.collection("outlets").doc(targetOutlet).collection("aggregator_auth_sessions").doc("SWIGGY");
+  docRef.set({ state: "IDLE", message: "Ready — Click Send OTP", processed: true }, { merge: true }).catch(() => {});
+  docRef.onSnapshot((snap) => {
+    if (snap.exists) handleSwiggyOtpFlow(docRef, snap.data());
+  }, (err) => console.error("[SWIGGY_OTP_SNAP_ERR]", err.message));
 })();

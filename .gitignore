@@ -3,3 +3,6 @@ serviceAccountKey.json
 .env
 sessions/*
 !sessions/.gitkeep
+
+.aider*
+*.bak_playwright
