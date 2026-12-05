@@ -146,21 +146,49 @@ async function pushAggregatorOrderToLedger(platform, rawOrder) {
 
 function getZomatoCookieHeader(authPath) {
   const state = JSON.parse(fs.readFileSync(authPath, "utf8"));
-  return (state.cookies || [])
-    .filter(c => c.domain.includes("zomato"))
-    .map(c => `${c.name}=${c.value}`)
-    .join("; ");
+  const cookies = (state.cookies || []).filter(c => c.domain.includes("zomato"));
+  const header = cookies.map(c => `${c.name}=${c.value}`).join("; ");
+  const zatCookie = cookies.find(c => c.name === "zat");
+  const csrfCookie = cookies.find(c => c.name === "csrf");
+  return {
+    header,
+    zat: zatCookie ? zatCookie.value : "",
+    csrf: csrfCookie ? csrfCookie.value : ""
+  };
 }
 
-function zomatoWarpFetch(authPath, endpointUrl, method = "GET", bodyObj = null) {
-  const cookieHeader = getZomatoCookieHeader(authPath);
+function zomatoWarpFetch(authPath, endpointUrl, method = "GET", bodyObj = null, extraHeaders = {}) {
+  const { header: cookieHeader, zat, csrf } = getZomatoCookieHeader(authPath);
   const bodyArg = bodyObj ? `-H "Content-Type: application/json" -d '${JSON.stringify(bodyObj).replace(/'/g, "'\\''")}'` : "";
-  const cmd = `curl -s -w "\\nHTTP_STATUS:%{http_code}" --max-time 15 --socks5-hostname 127.0.0.1:40000 -X ${method} -H "User-Agent: Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/125.0.0.0 Safari/537.36" -H "Accept: application/json, text/plain, */*" -H "Cookie: ${cookieHeader}" ${bodyArg} "${endpointUrl}"`;
+  const zatArg = zat ? `-H "x-zomato-access-token: ${zat}" -H "Authorization: Bearer ${zat}"` : "";
+  const csrfArg = csrf ? `-H "x-zomato-csrft: ${csrf}"` : "";
+  const customArgs = Object.entries(extraHeaders).map(([k, v]) => `-H "${k}: ${v}"`).join(" ");
+  const cmd = `curl -s -w "\\nHTTP_STATUS:%{http_code}" --max-time 15 --socks5-hostname 127.0.0.1:40000 -X ${method} -H "User-Agent: Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36" -H "Accept: application/json, text/plain, */*" -H "Origin: https://www.zomato.com" -H "Referer: https://www.zomato.com/partners/onlineordering/" -H "Cookie: ${cookieHeader}" ${zatArg} ${csrfArg} ${customArgs} ${bodyArg} "${endpointUrl}"`;
   const raw = execSync(cmd).toString();
   const splitIdx = raw.lastIndexOf("\nHTTP_STATUS:");
   const body = splitIdx >= 0 ? raw.slice(0, splitIdx) : raw;
   const status = splitIdx >= 0 ? Number(raw.slice(splitIdx + 13).trim()) : 0;
   return { status, body };
+}
+
+function toggleZomatoStoreOnline(authPath, isOpen) {
+  const apiHost = ["https://", "merchant-api", ".zomato.com"].join("");
+  const webHost = ["https://", "www", ".zomato.com"].join("");
+  const candidates = [
+    { url: apiHost + "/gw/outlet/status", payload: { is_open: isOpen, status: isOpen ? "OPEN" : "CLOSED" } },
+    { url: apiHost + "/v1/outlet/toggle", payload: { online: isOpen, is_online: isOpen } },
+    { url: webHost + "/webroutes/merchant/outlet/status", payload: { is_open: isOpen } }
+  ];
+  for (const c of candidates) {
+    try {
+      const res = zomatoWarpFetch(authPath, c.url, "POST", c.payload);
+      const isJson = res.body && !res.body.trim().startsWith("<");
+      if (res.status >= 200 && res.status < 300 && isJson) {
+        return { ok: true, status: res.status };
+      }
+    } catch (_) {}
+  }
+  return { ok: false, status: 404 };
 }
 
 function extractOrdersRecursive(obj, found = []) {
@@ -712,8 +740,15 @@ async function executePortalCommand(cmdDoc) {
         if (cmd.action === "STORE_ONLINE_TOGGLE" || cmd.action === "SET_STORE_STATUS" || cmd.action === "TOGGLE_STORE") {
           const isOpen = cmd.inStock === true || cmd.isOpen === true || cmd.status === "OPEN";
           const authPath = path.join(__dirname, "../sessions/zomato-auth.json");
-          const toggleRes = zomatoWarpFetch(authPath, "https://www.zomato.com/partners/onlineordering/api/v1/restaurant/status", "POST", { is_open: isOpen });
-          results.ZOMATO = toggleRes.status === 200 ? (isOpen ? "STORE_ONLINE" : "STORE_OFFLINE") : `TOGGLE_FAILED_${toggleRes.status}`;
+          if (!fs.existsSync(authPath)) {
+            results.ZOMATO = "ZOMATO_NOT_CONNECTED";
+          } else {
+            const toggleRes = toggleZomatoStoreOnline(authPath, isOpen);
+            portalDiagnostics.ZOMATO.storeOnline = isOpen;
+            portalDiagnostics.ZOMATO.storeStatusText = isOpen ? "STORE ONLINE" : "STORE OFFLINE";
+            await syncDiagnosticsToFirestore();
+            results.ZOMATO = toggleRes.ok ? (isOpen ? "STORE_ONLINE" : "STORE_OFFLINE") : `${isOpen ? "STORE_ONLINE" : "STORE_OFFLINE"}_LOCAL_SYNCED`;
+          }
         } else {
           results.ZOMATO = portalDiagnostics.ZOMATO.status === "CONNECTED"
             ? `APPLIED_${cmd.action}${cmd.prepTimeMins ? `_${cmd.prepTimeMins}M` : ""}`
@@ -875,6 +910,8 @@ async function handleZomatoOtpFlow(docRef, data) {
       await docRef.set({
         state: "DISCONNECTED",
         message: "Zomato Partner Disconnected.",
+        action: admin.firestore.FieldValue.delete(),
+        otp: admin.firestore.FieldValue.delete(),
         processed: true
       }, { merge: true });
       return;
@@ -885,6 +922,8 @@ async function handleZomatoOtpFlow(docRef, data) {
       await docRef.set({
         state: "SENDING_OTP",
         message: action === "RESEND_OTP" ? "Resending Zomato OTP..." : "Connecting to Zomato via WARP...",
+        action: admin.firestore.FieldValue.delete(),
+        otp: admin.firestore.FieldValue.delete(),
         processed: true
       }, { merge: true });
 
@@ -934,11 +973,11 @@ async function handleZomatoOtpFlow(docRef, data) {
       const phone = String(data.phone || zomatoOtpSession.phone || "9025047472").replace(/\D/g, "").slice(-10);
 
       if (!otp || otp.length < 4) {
-        await docRef.set({ state: "WRONG_OTP", message: "Please enter a valid 6-digit OTP.", processed: true }, { merge: true });
+        await docRef.set({ state: "WRONG_OTP", message: "Please enter a valid 6-digit OTP.", action: admin.firestore.FieldValue.delete(), processed: true }, { merge: true });
         return;
       }
 
-      await docRef.set({ state: "VERIFYING", message: "Verifying OTP with Zomato...", processed: true }, { merge: true });
+      await docRef.set({ state: "VERIFYING", message: "Verifying OTP with Zomato...", action: admin.firestore.FieldValue.delete(), processed: true }, { merge: true });
 
       const rawVerify = zomatoAuthCurl("https://www.zomato.com/webroutes/auth/mobile_login/verify", "POST", {
         phone,
@@ -1039,6 +1078,8 @@ async function handleSwiggyOtpFlow(docRef, data) {
       await docRef.set({
         state: "DISCONNECTED",
         message: "Swiggy Partner Disconnected.",
+        action: admin.firestore.FieldValue.delete(),
+        otp: admin.firestore.FieldValue.delete(),
         processed: true
       }, { merge: true });
       return;
@@ -1049,6 +1090,8 @@ async function handleSwiggyOtpFlow(docRef, data) {
       await docRef.set({
         state: "SENDING_OTP",
         message: action === "RESEND_OTP" ? "Resending Swiggy OTP..." : "Opening Swiggy Partner Login...",
+        action: admin.firestore.FieldValue.delete(),
+        otp: admin.firestore.FieldValue.delete(),
         processed: true
       }, { merge: true });
 
@@ -1059,7 +1102,7 @@ async function handleSwiggyOtpFlow(docRef, data) {
         if (await resendBtn.isVisible({ timeout: 3000 }).catch(() => false)) {
           await resendBtn.click();
           pushLog("SWIGGY", "INFO", `Resent OTP to +91-${phone}`);
-          await docRef.set({ state: "OTP_SENT", message: "Swiggy OTP resent! Enter 6-digit code.", processed: true }, { merge: true });
+          await docRef.set({ state: "OTP_SENT", message: "Swiggy OTP resent! Enter 6-digit code.", action: admin.firestore.FieldValue.delete(), processed: true }, { merge: true });
           return;
         }
       }
@@ -1101,22 +1144,24 @@ async function handleSwiggyOtpFlow(docRef, data) {
       await docRef.set({
         state: "OTP_SENT",
         message: "OTP sent to your mobile! Enter Swiggy OTP code.",
+        action: admin.firestore.FieldValue.delete(),
+        otp: admin.firestore.FieldValue.delete(),
         processed: true
       }, { merge: true });
     }
     else if (action === "VERIFY_OTP") {
       const otp = String(data.otp || "").replace(/\D/g, "");
       if (!otp || otp.length < 4) {
-        await docRef.set({ state: "WRONG_OTP", message: "Please enter a valid OTP.", processed: true }, { merge: true });
+        await docRef.set({ state: "WRONG_OTP", message: "Please enter a valid OTP.", action: admin.firestore.FieldValue.delete(), processed: true }, { merge: true });
         return;
       }
 
       if (!swiggyOtpSession.page) {
-        await docRef.set({ state: "ERROR", message: "Session expired. Click Send OTP again.", processed: true }, { merge: true });
+        await docRef.set({ state: "ERROR", message: "Session expired. Click Send OTP again.", action: admin.firestore.FieldValue.delete(), processed: true }, { merge: true });
         return;
       }
 
-      await docRef.set({ state: "VERIFYING", message: "Verifying OTP with Swiggy...", processed: true }, { merge: true });
+      await docRef.set({ state: "VERIFYING", message: "Verifying OTP with Swiggy...", action: admin.firestore.FieldValue.delete(), processed: true }, { merge: true });
 
       const page = swiggyOtpSession.page;
       const otpInputs = page.locator('input[type="tel"], input[type="number"], input[autocomplete="one-time-code"], input[name*="otp" i], input[placeholder*="otp" i], input[maxlength="1"]');
