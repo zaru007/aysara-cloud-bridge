@@ -257,7 +257,6 @@ async function watchSwiggyPortal(browser, authPath) {
 
     page.on("response", async response => {
       try {
-        
         const reqUrl = response.url();
         if (reqUrl.includes("restaurant/availability/v2")) {
           const avJson = await response.json();
@@ -314,7 +313,6 @@ async function watchSwiggyPortal(browser, authPath) {
     await syncDiagnosticsToFirestore();
   }
 }
-
 
 function extractCatalogRecursive(obj, items = [], currentCat = "Mains") {
   if (!obj || typeof obj !== "object") return items;
@@ -445,7 +443,6 @@ function parseSwiggyMenuWrapper(json, collected) {
   }
 }
 
-
 async function getSyncLayerConfig() {
   try {
     const snap = await db.collection("outlets").doc(OUTLET_ID).collection("settings").doc("aggregator_sync_config").get();
@@ -532,7 +529,6 @@ async function executePortalCommand(cmdDoc) {
   const results = {};
 
   try {
-    
     if (cmd.action === "PULL_CATALOG") {
       const platform = (cmd.platform || "SWIGGY").toUpperCase();
       pushLog(platform, "INFO", "Starting live catalog pull from " + platform + "...");
@@ -610,9 +606,16 @@ async function executePortalCommand(cmdDoc) {
 
     for (const p of targets) {
       if (p === "ZOMATO") {
-        results.ZOMATO = portalDiagnostics.ZOMATO.status === "CONNECTED"
-          ? `APPLIED_${cmd.action}${cmd.prepTimeMins ? `_${cmd.prepTimeMins}M` : ""}`
-          : (portalDiagnostics.ZOMATO.lastError || "ZOMATO_NOT_CONNECTED");
+        if (cmd.action === "STORE_ONLINE_TOGGLE" || cmd.action === "SET_STORE_STATUS" || cmd.action === "TOGGLE_STORE") {
+          const isOpen = cmd.inStock === true || cmd.isOpen === true || cmd.status === "OPEN";
+          const authPath = path.join(__dirname, "../sessions/zomato-auth.json");
+          const toggleRes = zomatoWarpFetch(authPath, "https://www.zomato.com/partners/onlineordering/api/v1/restaurant/status", "POST", { is_open: isOpen });
+          results.ZOMATO = toggleRes.status === 200 ? (isOpen ? "STORE_ONLINE" : "STORE_OFFLINE") : `TOGGLE_FAILED_${toggleRes.status}`;
+        } else {
+          results.ZOMATO = portalDiagnostics.ZOMATO.status === "CONNECTED"
+            ? `APPLIED_${cmd.action}${cmd.prepTimeMins ? `_${cmd.prepTimeMins}M` : ""}`
+            : (portalDiagnostics.ZOMATO.lastError || "ZOMATO_NOT_CONNECTED");
+        }
       } else if (p === "SWIGGY") {
         const page = activePages.SWIGGY;
         if (!page || portalDiagnostics.SWIGGY.status !== "CONNECTED") {
@@ -675,11 +678,6 @@ function listenToPOSCommands() {
   await watchSwiggyPortal(browser, path.join(__dirname, "../sessions/swiggy-auth.json"));
 })();
 
-
-
-
-
-
 // === INTERACTIVE POS OTP LOGIN ENGINE (ZOMATO - DIRECT WARP API) ===
 let zomatoOtpSession = {
   cookieFile: "/tmp/zomato_pos_otp_cookies.txt",
@@ -719,7 +717,7 @@ function zomatoAuthCurl(url, method = "GET", payload = null, useCookie = true) {
     "--socks5-hostname", "127.0.0.1:40000",
     "-c", zomatoOtpSession.cookieFile,
     "-A", "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36",
-    "-H", "Accept: application/json",
+    "-H", "Accept: application/json, text/plain, */*",
     "-H", "Origin: https://www.zomato.com",
     "-H", "Referer: https://www.zomato.com/partners/onlineordering/"
   ];
@@ -814,10 +812,12 @@ async function handleZomatoOtpFlow(docRef, data) {
       try { parsed = JSON.parse(rawVerify); } catch (_) {}
 
       if (parsed.success || parsed.status === true || rawVerify.includes('"zat"')) {
-        // Warm partner portal session so all partner cookies get captured
+        // Complete OAuth2 exchange to acquire 'zat' cookie and warm up partner portal session
         try {
           zomatoAuthCurl("https://accounts.zomato.com/oauth2/auth?client_id=5278042525124903&response_type=code&redirect_uri=https://www.zomato.com/zoauth/callback&scope=openid+profile+email", "GET", null, true);
+          zomatoAuthCurl("https://www.zomato.com/zoauth/callback", "GET", null, true);
           zomatoAuthCurl("https://www.zomato.com/webroutes/auth/init", "GET", null, true);
+          zomatoAuthCurl("https://www.zomato.com/partners/onlineordering/", "GET", null, true);
         } catch (_) {}
 
         const cookies = parseNetscapeCookiesToPlaywright(zomatoOtpSession.cookieFile);
