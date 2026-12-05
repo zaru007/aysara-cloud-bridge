@@ -2,15 +2,18 @@ const { default: makeWASocket, useMultiFileAuthState, DisconnectReason, fetchLat
 const pino = require("pino");
 const qrcode = require("qrcode-terminal");
 const fs = require("fs");
+const path = require("path");
 const { db, admin, OUTLET_ID } = require("./firebase");
 
 let sock = null;
 let waStatus = "INITIALIZING";
 let latestQrString = null;
 
-const authDir = fs.existsSync("./sessions/whatsapp-auth")
-  ? "./sessions/whatsapp-auth"
-  : (fs.existsSync("./baileys_auth_info") ? "./baileys_auth_info" : "./sessions/whatsapp-auth");
+const primarySessionDir = path.join(__dirname, "../sessions/whatsapp-auth");
+const legacySessionDir = path.join(__dirname, "../baileys_auth_info");
+const authDir = fs.existsSync(primarySessionDir)
+  ? primarySessionDir
+  : (fs.existsSync(legacySessionDir) ? legacySessionDir : primarySessionDir);
 
 async function syncWaHealth(extra = {}) {
   try {
@@ -89,17 +92,102 @@ function formatLiveMenuMessage(ctx) {
 }
 
 async function sendHumanReply(jid, text) {
-  if (!sock) return;
+  if (!sock) return false;
   try {
     await sock.sendPresenceUpdate("composing", jid);
     await new Promise(r => setTimeout(r, 1200));
     await sock.sendMessage(jid, { text });
+    return true;
   } catch (e) {
     console.error("Send error:", e.message);
+    return false;
+  }
+}
+
+const processingOrderDocs = new Set();
+
+async function processOrderLifecycleDoc(docSnap) {
+  const docId = docSnap.id;
+  if (processingOrderDocs.has(docId)) return;
+  processingOrderDocs.add(docId);
+
+  try {
+    const data = docSnap.data();
+    const jid = data.customerWhatsappId || (data.customerPhone ? `${data.customerPhone.replace(/\D/g, "")}@s.whatsapp.net` : null);
+
+    if (data.status === "AWAITING_PAYMENT" && !data.paymentLinkSent && jid && waStatus === "ACTIVE") {
+      const payUrl = data.razorpayPaymentLink || `https://rzp.io/i/${OUTLET_ID.slice(0, 6)}_${data.orderNumber}`;
+      const sent = await sendHumanReply(
+        jid,
+        `✅ *உங்கள் ஆர்டர் (#${data.orderNumber}) ஹோட்டலால் ஏற்றுக்கொள்ளப்பட்டது!*\n\n` +
+        `💳 சமையலைத் தொடங்க கீழே உள்ள *Razorpay Payment Link* மூலம் *₹${data.total}* செலுத்தவும்:\n${payUrl}\n\n` +
+        `⏸️ _பேமெண்ட் உறுதி செய்யப்பட்டவுடன் (Payment Acknowledged) உங்கள் ஆர்டர் தானாகவே சமையலறைக்கு அனுப்பப்படும்._`
+      );
+      if (sent) {
+        await docSnap.ref.update({ paymentLinkSent: true });
+      }
+    }
+
+    if (data.status === "REJECTED" && !data.rejectionNotified && jid && waStatus === "ACTIVE") {
+      const sent = await sendHumanReply(
+        jid,
+        `❌ மன்னிக்கவும்! உங்கள் ஆர்டர் (#${data.orderNumber}) தற்போது கையிருப்பு இல்லாததால் ஏற்றுக்கொள்ள முடியவில்லை. வேறு உணவுகளுக்கு *"Menu"* என அனுப்பவும்.`
+      );
+      if (sent) {
+        await docSnap.ref.update({ rejectionNotified: true });
+      }
+    }
+
+    if (data.paymentStatus === "PAID" && data.status === "CONFIRMED" && !data.kotPrinted) {
+      await db.collection("outlets").doc(OUTLET_ID).collection("print_queue").add({
+        type: "KOT",
+        printMode: "MODE_2_IMAGE_RASTER",
+        orderId: docSnap.id,
+        orderNumber: data.orderNumber,
+        source: data.source,
+        items: data.items || [],
+        omitPricing: true,
+        status: "QUEUED",
+        createdAt: admin.firestore.FieldValue.serverTimestamp()
+      });
+      await docSnap.ref.update({ kotPrinted: true });
+
+      if (jid && waStatus === "ACTIVE") {
+        await sendHumanReply(
+          jid,
+          `🎉 *Razorpay பேமெண்ட் (₹${data.total}) உறுதி செய்யப்பட்டது!*\nஉங்கள் ஆர்டர் (#${data.orderNumber}) சமையலறைக்கு அனுப்பப்பட்டுவிட்டது. விரைவில் தயாராகிவிடும்!`
+        );
+      }
+    }
+  } catch (e) {
+    console.error("Order lifecycle doc error:", e.message);
+  } finally {
+    processingOrderDocs.delete(docId);
+  }
+}
+
+async function flushPendingOrderLifecycles() {
+  try {
+    const ordersCol = db.collection("outlets").doc(OUTLET_ID).collection("orders");
+    const [awaitingSnap, paidSnap] = await Promise.all([
+      ordersCol.where("source", "in", ["WHATSAPP", "ONLINE_STORE"]).where("status", "==", "AWAITING_PAYMENT").get(),
+      ordersCol.where("source", "in", ["WHATSAPP", "ONLINE_STORE"]).where("status", "==", "CONFIRMED").get()
+    ]);
+    for (const d of awaitingSnap.docs) {
+      if (!d.data().paymentLinkSent) await processOrderLifecycleDoc(d);
+    }
+    for (const d of paidSnap.docs) {
+      if (d.data().paymentStatus === "PAID" && !d.data().kotPrinted) await processOrderLifecycleDoc(d);
+    }
+  } catch (e) {
+    console.error("Flush pending orders error:", e.message);
   }
 }
 
 async function startWhatsAppBot() {
+  if (!fs.existsSync(authDir)) {
+    fs.mkdirSync(authDir, { recursive: true });
+  }
   const { state, saveCreds } = await useMultiFileAuthState(authDir);
   const { version } = await fetchLatestBaileysVersion();
 
@@ -126,6 +214,7 @@ async function startWhatsAppBot() {
       latestQrString = null;
       console.log("✅ Service B: WhatsApp Smart Knowledge & Ordering Bot ACTIVE 24x7!");
       await syncWaHealth();
+      await flushPendingOrderLifecycles();
     }
     if (connection === "close") {
       const code = lastDisconnect?.error?.output?.statusCode;
@@ -154,7 +243,6 @@ async function startWhatsAppBot() {
         console.log(`💬 Incoming from ${jid}: "${text}"`);
         const ctx = await getOutletContext();
 
-        // 1. Order Pattern e.g. "1x2, 3x1"
         const orderMatches = [...text.matchAll(/(\d+)\s*[xX*]\s*(\d+)/g)];
         if (orderMatches.length > 0 && ctx.menu.length > 0) {
           const selectedItems = [];
@@ -205,20 +293,17 @@ async function startWhatsAppBot() {
           }
         }
 
-        // 2. Menu / Greeting
         if (/^(hi|hello|hey|vanakkam|வணக்கம்|menu|மெனு|start|order)$/i.test(text)) {
           await sendHumanReply(jid, formatLiveMenuMessage(ctx));
           continue;
         }
 
-        // 3. Smart Knowledge Base Q&A
         const kbAnswer = buildSmartKnowledgeReply(text, ctx);
         if (kbAnswer) {
           await sendHumanReply(jid, kbAnswer);
           continue;
         }
 
-        // 4. Helpful Fallback
         await sendHumanReply(
           jid,
           `🙏 *${ctx.hotelName}* வரவேற்கிறது!\n` +
@@ -238,49 +323,8 @@ function watchOnlineAndWhatsappOrderLifecycle() {
     .where("source", "in", ["WHATSAPP", "ONLINE_STORE"])
     .onSnapshot(async (snap) => {
       for (const change of snap.docChanges()) {
-        if (change.type !== "modified") continue;
-        const data = change.doc.data();
-        const jid = data.customerWhatsappId || (data.customerPhone ? `${data.customerPhone.replace(/\D/g, "")}@s.whatsapp.net` : null);
-
-        if (data.status === "AWAITING_PAYMENT" && !data.paymentLinkSent && jid && waStatus === "ACTIVE") {
-          const payUrl = data.razorpayPaymentLink || `https://rzp.io/i/${OUTLET_ID.slice(0, 6)}_${data.orderNumber}`;
-          await sendHumanReply(
-            jid,
-            `✅ *உங்கள் ஆர்டர் (#${data.orderNumber}) ஹோட்டலால் ஏற்றுக்கொள்ளப்பட்டது!*\n\n` +
-            `💳 சமையலைத் தொடங்க கீழே உள்ள *Razorpay Payment Link* மூலம் *₹${data.total}* செலுத்தவும்:\n${payUrl}\n\n` +
-            `⏸️ _பேமெண்ட் உறுதி செய்யப்பட்டவுடன் (Payment Acknowledged) உங்கள் ஆர்டர் தானாகவே சமையலறைக்கு அனுப்பப்படும்._`
-          );
-          await change.doc.ref.update({ paymentLinkSent: true });
-        }
-
-        if (data.status === "REJECTED" && !data.rejectionNotified && jid && waStatus === "ACTIVE") {
-          await sendHumanReply(
-            jid,
-            `❌ மன்னிக்கவும்! உங்கள் ஆர்டர் (#${data.orderNumber}) தற்போது கையிருப்பு இல்லாததால் ஏற்றுக்கொள்ள முடியவில்லை. வேறு உணவுகளுக்கு *"Menu"* என அனுப்பவும்.`
-          );
-          await change.doc.ref.update({ rejectionNotified: true });
-        }
-
-        if (data.paymentStatus === "PAID" && data.status === "CONFIRMED" && !data.kotPrinted) {
-          await db.collection("outlets").doc(OUTLET_ID).collection("print_queue").add({
-            type: "KOT",
-            printMode: "MODE_2_IMAGE_RASTER",
-            orderId: change.doc.id,
-            orderNumber: data.orderNumber,
-            source: data.source,
-            items: data.items || [],
-            omitPricing: true,
-            status: "QUEUED",
-            createdAt: admin.firestore.FieldValue.serverTimestamp()
-          });
-          await change.doc.ref.update({ kotPrinted: true });
-
-          if (jid && waStatus === "ACTIVE") {
-            await sendHumanReply(
-              jid,
-              `🎉 *Razorpay பேமெண்ட் (₹${data.total}) உறுதி செய்யப்பட்டது!*\nஉங்கள் ஆர்டர் (#${data.orderNumber}) சமையலறைக்கு அனுப்பப்பட்டுவிட்டது. விரைவில் தயாராகிவிடும்!`
-            );
-          }
+        if (change.type === "added" || change.type === "modified") {
+          await processOrderLifecycleDoc(change.doc);
         }
       }
     }, err => console.error("Lifecycle watcher error:", err.message));
