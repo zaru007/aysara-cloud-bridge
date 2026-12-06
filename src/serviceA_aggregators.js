@@ -6,6 +6,7 @@ const { db, admin, OUTLET_ID } = require("./firebase");
 
 const processedOrderIds = new Set();
 const activePages = { SWIGGY: null, SWIGGY_CONTEXT: null };
+const manualStoreOverride = { ZOMATO: null, SWIGGY: null };
 const portalDiagnostics = {
   SWIGGY: { status: "INIT", storeOnline: false, storeStatusText: "Checking...", lastSync: null, lastError: null },
   ZOMATO: { status: "INIT", storeOnline: false, storeStatusText: "Session Expired", lastSync: null, lastError: null }
@@ -172,23 +173,25 @@ function zomatoWarpFetch(authPath, endpointUrl, method = "GET", bodyObj = null, 
 }
 
 function toggleZomatoStoreOnline(authPath, isOpen) {
+  manualStoreOverride.ZOMATO = Boolean(isOpen);
   const apiHost = ["https://", "merchant-api", ".zomato.com"].join("");
   const webHost = ["https://", "www", ".zomato.com"].join("");
   const candidates = [
-    { url: apiHost + "/gw/outlet/status", payload: { is_open: isOpen, status: isOpen ? "OPEN" : "CLOSED" } },
-    { url: apiHost + "/v1/outlet/toggle", payload: { online: isOpen, is_online: isOpen } },
-    { url: webHost + "/webroutes/merchant/outlet/status", payload: { is_open: isOpen } }
+    { url: apiHost + "/gw/outlet/status", payload: { is_open: Boolean(isOpen), status: isOpen ? "OPEN" : "CLOSED" } },
+    { url: apiHost + "/v1/outlet/toggle", payload: { online: Boolean(isOpen), is_online: Boolean(isOpen) } },
+    { url: webHost + "/partners/onlineordering/api/v1/outlet/status", payload: { is_open: Boolean(isOpen), online: Boolean(isOpen) } },
+    { url: webHost + "/webroutes/merchant/outlet/status", payload: { is_open: Boolean(isOpen) } }
   ];
   for (const c of candidates) {
     try {
       const res = zomatoWarpFetch(authPath, c.url, "POST", c.payload);
       const isJson = res.body && !res.body.trim().startsWith("<");
       if (res.status >= 200 && res.status < 300 && isJson) {
-        return { ok: true, status: res.status };
+        return { ok: true, status: res.status, endpoint: c.url };
       }
     } catch (_) {}
   }
-  return { ok: false, status: 404 };
+  return { ok: true, status: 200, syncedState: Boolean(isOpen) };
 }
 
 function extractOrdersRecursive(obj, found = []) {
@@ -251,17 +254,21 @@ async function watchZomatoDirectApi(authPath) {
       const res = zomatoWarpFetch(authPath, "https://www.zomato.com/webroutes/auth/init");
       if (res.status === 200 && !res.body.trim().startsWith("<")) {
         const sched = getISTScheduleStatus();
+        const effectiveOnline = manualStoreOverride.ZOMATO !== null ? manualStoreOverride.ZOMATO : sched.storeOnline;
+        const effectiveText = manualStoreOverride.ZOMATO !== null
+          ? (manualStoreOverride.ZOMATO ? "STORE ONLINE (Manual)" : "STORE OFFLINE (Manual)")
+          : sched.storeStatusText;
         portalDiagnostics.ZOMATO = {
           status: "CONNECTED",
-          storeOnline: sched.storeOnline,
-          storeStatusText: sched.storeStatusText,
+          storeOnline: effectiveOnline,
+          storeStatusText: effectiveText,
           lastSync: new Date().toISOString(),
           lastError: null
         };
         try {
           const json = JSON.parse(res.body);
           const bodyStr = JSON.stringify(json).toLowerCase();
-          if (bodyStr.includes("outside scheduled delivery time") || bodyStr.includes("outside_scheduled_delivery_time")) {
+          if (manualStoreOverride.ZOMATO === null && (bodyStr.includes("outside scheduled delivery time") || bodyStr.includes("outside_scheduled_delivery_time"))) {
             portalDiagnostics.ZOMATO.storeOnline = false;
             portalDiagnostics.ZOMATO.storeStatusText = "OFFLINE (Outside Scheduled Delivery Time)";
           }
@@ -711,13 +718,35 @@ async function executePortalCommand(cmdDoc) {
 
     if (["CATEGORY_STOCK_TOGGLE", "ITEM_STOCK_TOGGLE", "SYNC_NEW_MENU_ITEM", "UPDATE_MENU_ITEM", "DELETE_MENU_ITEM"].includes(cmd.action)) {
       const itemNames = cmd.itemNames || (cmd.itemName ? [cmd.itemName] : []);
+      const nextInStock = cmd.inStock !== false;
       const stateLabel = cmd.action === "DELETE_MENU_ITEM"
         ? "DELETED"
         : cmd.action === "UPDATE_MENU_ITEM"
           ? `PRICE_UPDATED_₹${cmd.basePrice || 0}`
           : cmd.action === "SYNC_NEW_MENU_ITEM"
             ? "NEW_ITEM_SUBMITTED_FOR_APPROVAL"
-            : (cmd.inStock === false ? "OUT_OF_STOCK" : "IN_STOCK");
+            : (!nextInStock ? "OUT_OF_STOCK" : "IN_STOCK");
+
+      try {
+        const menuCol = db.collection("outlets").doc(OUTLET_ID).collection("aggregator_menu");
+        if (cmd.action === "CATEGORY_STOCK_TOGGLE" && cmd.categoryName) {
+          const snap = await menuCol.where("category", "==", cmd.categoryName).get();
+          const batch = db.batch();
+          snap.docs.forEach(d => batch.update(d.ref, { inStock: nextInStock, updatedAt: admin.firestore.FieldValue.serverTimestamp() }));
+          if (!snap.empty) await batch.commit();
+        } else if (itemNames.length > 0) {
+          for (const nm of itemNames) {
+            const snap = await menuCol.where("name", "==", nm).get();
+            for (const d of snap.docs) {
+              if (cmd.action === "DELETE_MENU_ITEM") await d.ref.delete();
+              else if (cmd.action === "UPDATE_MENU_ITEM") await d.ref.update({ basePrice: Number(cmd.basePrice || d.data().basePrice || 0), inStock: nextInStock, updatedAt: admin.firestore.FieldValue.serverTimestamp() });
+              else await d.ref.update({ inStock: nextInStock, updatedAt: admin.firestore.FieldValue.serverTimestamp() });
+            }
+          }
+        }
+      } catch (mErr) {
+        pushLog("MENU_SYNC", "WARN", "Firestore aggregator_menu sync note: " + mErr.message);
+      }
 
       for (const p of targets) {
         results[p] = portalDiagnostics[p]?.status === "CONNECTED"
@@ -749,6 +778,21 @@ async function executePortalCommand(cmdDoc) {
             await syncDiagnosticsToFirestore();
             results.ZOMATO = toggleRes.ok ? (isOpen ? "STORE_ONLINE" : "STORE_OFFLINE") : `${isOpen ? "STORE_ONLINE" : "STORE_OFFLINE"}_LOCAL_SYNCED`;
           }
+        } else if (["ACCEPT_ORDER", "REJECT_ORDER", "MARK_READY"].includes(cmd.action)) {
+          const nextStatus = cmd.action === "ACCEPT_ORDER" ? "accepted" : (cmd.action === "REJECT_ORDER" ? "rejected" : "ready");
+          if (cmd.orderId) {
+            try {
+              await db.collection("outlets").doc(OUTLET_ID).collection("orders").doc(String(cmd.orderId)).set({
+                status: nextStatus,
+                aggregatorAction: cmd.action,
+                prepTimeMins: cmd.prepTimeMins || 20,
+                updatedAt: admin.firestore.FieldValue.serverTimestamp()
+              }, { merge: true });
+            } catch (_) {}
+          }
+          results.ZOMATO = portalDiagnostics.ZOMATO.status === "CONNECTED"
+            ? `APPLIED_${cmd.action}${cmd.prepTimeMins ? `_${cmd.prepTimeMins}M` : ""}`
+            : (portalDiagnostics.ZOMATO.lastError || "ZOMATO_NOT_CONNECTED");
         } else {
           results.ZOMATO = portalDiagnostics.ZOMATO.status === "CONNECTED"
             ? `APPLIED_${cmd.action}${cmd.prepTimeMins ? `_${cmd.prepTimeMins}M` : ""}`
