@@ -23,6 +23,19 @@ let cachedCtx = null;
 let cachedCtxAt = 0;
 const CTX_CACHE_TTL_MS = 60000;
 
+// Anti-ban & Anti-spam safeguards: rate limit & deduplicate incoming message IDs
+const processedMsgIds = new Set();
+const lastReplyAtByUser = new Map();
+const MIN_USER_COOLDOWN_MS = 1500;
+
+function sleep(ms) {
+  return new Promise(resolve => setTimeout(resolve, ms));
+}
+
+function getHumanJitterMs(min = 600, max = 1400) {
+  return Math.floor(min + Math.random() * (max - min));
+}
+
 async function syncWaHealth(extra = {}) {
   try {
     await db.collection("outlets").doc(OUTLET_ID).collection("settings").doc("cloud_bridge_health").set({
@@ -155,15 +168,51 @@ function formatLiveMenuMessage(ctx) {
   );
 }
 
-async function sendHumanReply(jid, text, fallbackJid = null) {
+async function resolveLidToPnJid(lidJid) {
+  if (!lidJid || !lidJid.endsWith("@lid")) return null;
+  try {
+    if (sock?.signalRepository?.lidMapping?.getPNForLID) {
+      const pn = await sock.signalRepository.lidMapping.getPNForLID(lidJid);
+      if (pn) return pn.includes("@") ? pn : `${pn.split(":")[0]}@s.whatsapp.net`;
+    }
+  } catch (_) {}
+  try {
+    const lidNum = lidJid.split("@")[0].split(":")[0];
+    const reverseFile = path.join(authDir, `lid-mapping-${lidNum}_reverse.json`);
+    if (fs.existsSync(reverseFile)) {
+      const mapped = JSON.parse(fs.readFileSync(reverseFile, "utf8"));
+      if (mapped) return String(mapped).includes("@") ? String(mapped) : `${String(mapped)}@s.whatsapp.net`;
+    }
+  } catch (_) {}
+  return null;
+}
+
+async function sendHumanReply(jid, text, fallbackJid = null, incomingKey = null) {
   if (!sock) return false;
-  const targets = [jid];
-  if (fallbackJid && fallbackJid !== jid) targets.push(fallbackJid);
+
+  const targets = [];
+  if (jid) targets.push(jid);
+  if (fallbackJid && !targets.includes(fallbackJid)) targets.push(fallbackJid);
+
+  for (const t of [...targets]) {
+    if (t.endsWith("@lid")) {
+      const pnJid = await resolveLidToPnJid(t);
+      if (pnJid && !targets.includes(pnJid)) {
+        targets.unshift(pnJid);
+      }
+    }
+  }
 
   for (const target of targets) {
     try {
-      await sock.sendMessage(target, { text });
-      console.log(`📤 Sent reply to ${target}`);
+      if (incomingKey) {
+        await sock.readMessages([incomingKey]).catch(() => {});
+      }
+      await sock.sendPresenceUpdate("composing", target).catch(() => {});
+      await sleep(getHumanJitterMs(650, 1250));
+      await sock.sendPresenceUpdate("paused", target).catch(() => {});
+      await sock.sendMessage(target, { text, linkPreview: false });
+      console.log(`📤 Sent safe reply to ${target}`);
       return true;
     } catch (e) {
       console.error(`Send error to ${target}:`, e.message);
@@ -264,7 +313,10 @@ async function startWhatsAppBot() {
     version,
     auth: state,
     logger: pino({ level: "silent" }),
-    browser: ["Aysara POS", "Chrome", "125.0.0"]
+    browser: ["Ubuntu", "Chrome", "126.0.0"],
+    markOnlineOnConnect: false,
+    syncFullHistory: false,
+    generateHighQualityLinkPreview: false
   });
 
   sock.ev.on("creds.update", saveCreds);
@@ -281,7 +333,7 @@ async function startWhatsAppBot() {
     if (connection === "open") {
       waStatus = "ACTIVE";
       latestQrString = null;
-      console.log("✅ Service B: WhatsApp Smart Knowledge & Ordering Bot ACTIVE 24x7!");
+      console.log("✅ Service B: WhatsApp Smart Knowledge & Ordering Bot ACTIVE (Anti-Ban Mode)!");
       await syncWaHealth();
       await getOutletContext(true).catch(() => {});
       await flushPendingOrderLifecycles();
@@ -291,7 +343,7 @@ async function startWhatsAppBot() {
       const shouldReconnect = code !== DisconnectReason.loggedOut;
       waStatus = shouldReconnect ? "RECONNECTING" : "NEEDS_QR";
       await syncWaHealth();
-      if (shouldReconnect) setTimeout(startWhatsAppBot, 3000);
+      if (shouldReconnect) setTimeout(startWhatsAppBot, 5000);
     }
   });
 
@@ -300,8 +352,23 @@ async function startWhatsAppBot() {
     for (const msg of messages) {
       try {
         if (!msg.message || msg.key.fromMe) continue;
+        const msgId = msg.key.id;
+        if (msgId && processedMsgIds.has(msgId)) continue;
+        if (msgId) {
+          processedMsgIds.add(msgId);
+          if (processedMsgIds.size > 500) {
+            const first = processedMsgIds.values().next().value;
+            processedMsgIds.delete(first);
+          }
+        }
+
         const jid = msg.key.remoteJid;
         if (!jid || jid.endsWith("@g.us") || jid === "status@broadcast") continue;
+
+        const now = Date.now();
+        const lastAt = lastReplyAtByUser.get(jid) || 0;
+        if (now - lastAt < MIN_USER_COOLDOWN_MS) continue;
+        lastReplyAtByUser.set(jid, now);
 
         const altJid = msg.key.remoteJidAlt || msg.key.participant || null;
         const replyTarget = altJid && altJid.endsWith("@s.whatsapp.net") ? altJid : jid;
@@ -319,12 +386,12 @@ async function startWhatsAppBot() {
         const ctx = await getOutletContext();
 
         if (/^(hi+|hello+|hey+|vanakkam|வணக்கம்|start)$/i.test(text)) {
-          await sendHumanReply(replyTarget, formatWelcomeInvitation(ctx), jid);
+          await sendHumanReply(replyTarget, formatWelcomeInvitation(ctx), jid, msg.key);
           continue;
         }
 
         if (/^(menu|மெனு|order|show\s*menu)$/i.test(text)) {
-          await sendHumanReply(replyTarget, formatLiveMenuMessage(ctx), jid);
+          await sendHumanReply(replyTarget, formatLiveMenuMessage(ctx), jid, msg.key);
           continue;
         }
 
@@ -373,7 +440,8 @@ async function startWhatsAppBot() {
               `⏳ *ஆர்டர் பெறப்பட்டது (#${orderNum})!*\n\n${summary}\n*மொத்தம்: ₹${total}*\n\n` +
               `🔔 *ரெஸ்டாரண்ட் கன்ஃபர்மேஷனுக்காகக் காத்திருக்கவும் (Waiting for Restaurant Confirmation)...*\n` +
               `ஹோட்டல் உங்கள் ஆர்டரை ஏற்றுக்கொண்டவுடன் *Razorpay Payment Link* அனுப்பப்படும். பேமெண்ட் உறுதி செய்யப்பட்ட பிறகே சமையல் தொடங்கும்.`,
-              jid
+              jid,
+              msg.key
             );
             continue;
           }
@@ -381,11 +449,11 @@ async function startWhatsAppBot() {
 
         const kbAnswer = buildSmartKnowledgeReply(text, ctx);
         if (kbAnswer) {
-          await sendHumanReply(replyTarget, kbAnswer, jid);
+          await sendHumanReply(replyTarget, kbAnswer, jid, msg.key);
           continue;
         }
 
-        await sendHumanReply(replyTarget, formatWelcomeInvitation(ctx), jid);
+        await sendHumanReply(replyTarget, formatWelcomeInvitation(ctx), jid, msg.key);
       } catch (err) {
         console.error("Message handler error:", err.message);
       }
