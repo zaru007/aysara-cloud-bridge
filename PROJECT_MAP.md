@@ -25,6 +25,7 @@
 * **Cloud Bridge Repo:** `zaru007/aysara-cloud-bridge` (`/home/ubuntu/aysara-cloud-bridge`)
 * **Main POS Web Repo:** `zaru007/Aysara-Restaurant-SaaS` (`/home/ubuntu/aysara-pos-web`)
 * **Auto-Deploy CI/CD:** GitHub Actions (`.github/workflows/deploy.yml` & `build.yml`) is configured on `Aysara-Restaurant-SaaS` — every push to `main` automatically builds and deploys to Firebase Hosting (`aysarapos`, `fathimahotel`, `aysaratesting`).
+* **Render Backend & UptimeRobot Keep-Alive:** Render Singapore backend (`aysara-restaurant-pos.onrender.com/api/health`) is monitored by **UptimeRobot (Free Tier)** pinging every **5 minutes** to prevent Render free-tier cold starts/sleep and send email downtime alerts.
 
 ---
 
@@ -63,3 +64,4 @@
 
 * [ ] **TASK-13 (WhatsApp Interactive Menu & Click-to-Order Flow):** Upgrade `serviceB_whatsapp.js` welcome message ("வணக்கம் பாத்திமா ஹோட்டல்!") with compact clickable buttons / WhatsApp Click-to-Chat (`wa.me`) quick-reply links & interactive list/cart flow so customers can tap to view menu and tap items to order effortlessly.
 * [ ] **TASK-14 (Android App Development & Native Bridge Setup):** Build and configure the Aysara POS Android App (Capacitor / native bridge integration, background permissions, thermal printer & floating alert bridge — awaiting user specs).
+* [ ] **TASK-15 (Sandbox / Staging Environment Setup):** Configure `aysaratesting.web.app` + `sandbox` Git branch + isolated `SANDBOX_TEST_OUTLET` Firestore document and sandbox Cloud Bridge folder so new features can be tested safely before deploying to live production.

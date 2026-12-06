@@ -351,7 +351,7 @@ async function startWhatsAppBot() {
     if (type !== "notify") return;
     for (const msg of messages) {
       try {
-        if (!msg.message || msg.key.fromMe) continue;
+        if (!msg.message) continue;
         const msgId = msg.key.id;
         if (msgId && processedMsgIds.has(msgId)) continue;
         if (msgId) {
@@ -381,6 +381,22 @@ async function startWhatsAppBot() {
           ""
         ).trim();
         if (!text) continue;
+
+        // Ignore bot's own outgoing replies to prevent self-loop, while allowing owner's self-chat test commands
+        const isBotOwnReply =
+          msg.key.fromMe &&
+          (text.startsWith("🙏 *வணக்கம்") ||
+            text.startsWith("🍽️ *") ||
+            text.startsWith("🕒 *") ||
+            text.startsWith("📍 *") ||
+            text.startsWith("🛵 *") ||
+            text.startsWith("✨ *") ||
+            text.startsWith("⏳ *ஆர்டர்") ||
+            text.startsWith("✅ *உங்கள் ஆர்டர்") ||
+            text.startsWith("❌ மன்னிக்கவும்") ||
+            text.startsWith("🎉 *Razorpay"));
+        if (isBotOwnReply) continue;
+        if (msg.key.fromMe && !/^(hi+|hello+|hey+|vanakkam|வணக்கம்|start|menu|மெனு|order|shows*menu|time|address|delivery|d+s*[xX*]s*d+)$/i.test(text)) continue;
 
         console.log(`💬 Incoming from ${jid} (replyTo: ${replyTarget}): "${text}"`);
         const ctx = await getOutletContext();
