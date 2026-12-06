@@ -1,4 +1,4 @@
-const { default: makeWASocket, useMultiFileAuthState, DisconnectReason, fetchLatestBaileysVersion } = require("@whiskeysockets/baileys");
+const { default: makeWASocket, useMultiFileAuthState, DisconnectReason, fetchLatestBaileysVersion, jidNormalizedUser } = require("@whiskeysockets/baileys");
 const pino = require("pino");
 const qrcode = require("qrcode-terminal");
 const fs = require("fs");
@@ -23,17 +23,28 @@ let cachedCtx = null;
 let cachedCtxAt = 0;
 const CTX_CACHE_TTL_MS = 60000;
 
-// Anti-ban & Anti-spam safeguards: rate limit & deduplicate incoming message IDs
 const processedMsgIds = new Set();
 const lastReplyAtByUser = new Map();
-const MIN_USER_COOLDOWN_MS = 1500;
+const MIN_USER_COOLDOWN_MS = 1200;
 
 function sleep(ms) {
   return new Promise(resolve => setTimeout(resolve, ms));
 }
 
-function getHumanJitterMs(min = 600, max = 1400) {
+function getHumanJitterMs(min = 500, max = 1100) {
   return Math.floor(min + Math.random() * (max - min));
+}
+
+async function logWaDiagnostic(level, message) {
+  const time = new Date().toLocaleTimeString("en-IN", { timeZone: "Asia/Kolkata" });
+  console.log(`[${time}] [WHATSAPP] [${level}] ${message}`);
+  try {
+    await db.collection("outlets").doc(OUTLET_ID).collection("settings").doc("cloud_bridge_health").set({
+      "services.whatsappBot": waStatus,
+      lastWhatsappActivity: `[${time}] ${message}`,
+      updatedAt: admin.firestore.FieldValue.serverTimestamp()
+    }, { merge: true });
+  } catch (_) {}
 }
 
 async function syncWaHealth(extra = {}) {
@@ -173,7 +184,7 @@ async function resolveLidToPnJid(lidJid) {
   try {
     if (sock?.signalRepository?.lidMapping?.getPNForLID) {
       const pn = await sock.signalRepository.lidMapping.getPNForLID(lidJid);
-      if (pn) return pn.includes("@") ? pn : `${pn.split(":")[0]}@s.whatsapp.net`;
+      if (pn) return pn.includes("@") ? jidNormalizedUser(pn) : `${pn.split(":")[0]}@s.whatsapp.net`;
     }
   } catch (_) {}
   try {
@@ -181,18 +192,21 @@ async function resolveLidToPnJid(lidJid) {
     const reverseFile = path.join(authDir, `lid-mapping-${lidNum}_reverse.json`);
     if (fs.existsSync(reverseFile)) {
       const mapped = JSON.parse(fs.readFileSync(reverseFile, "utf8"));
-      if (mapped) return String(mapped).includes("@") ? String(mapped) : `${String(mapped)}@s.whatsapp.net`;
+      if (mapped) return String(mapped).includes("@") ? jidNormalizedUser(String(mapped)) : `${String(mapped)}@s.whatsapp.net`;
     }
   } catch (_) {}
   return null;
 }
 
-async function sendHumanReply(jid, text, fallbackJid = null, incomingKey = null) {
+async function sendHumanReply(jid, text, fallbackJid = null, rawMsg = null) {
   if (!sock) return false;
 
   const targets = [];
-  if (jid) targets.push(jid);
-  if (fallbackJid && !targets.includes(fallbackJid)) targets.push(fallbackJid);
+  if (jid) targets.push(jidNormalizedUser(jid));
+  if (fallbackJid) {
+    const normFallback = jidNormalizedUser(fallbackJid);
+    if (!targets.includes(normFallback)) targets.push(normFallback);
+  }
 
   for (const t of [...targets]) {
     if (t.endsWith("@lid")) {
@@ -205,17 +219,22 @@ async function sendHumanReply(jid, text, fallbackJid = null, incomingKey = null)
 
   for (const target of targets) {
     try {
-      if (incomingKey) {
-        await sock.readMessages([incomingKey]).catch(() => {});
+      if (rawMsg?.key && !rawMsg.key.fromMe) {
+        await sock.readMessages([rawMsg.key]).catch(() => {});
       }
       await sock.sendPresenceUpdate("composing", target).catch(() => {});
-      await sleep(getHumanJitterMs(650, 1250));
+      await sleep(getHumanJitterMs(500, 1000));
       await sock.sendPresenceUpdate("paused", target).catch(() => {});
-      await sock.sendMessage(target, { text, linkPreview: false });
-      console.log(`📤 Sent safe reply to ${target}`);
+
+      const sendOpts = { linkPreview: false };
+      const sentObj = await sock.sendMessage(target, { text, ...sendOpts });
+      if (sentObj?.key?.id) {
+        processedMsgIds.add(sentObj.key.id);
+      }
+      await logWaDiagnostic("SUCCESS", `Sent reply to ${target} (id: ${sentObj?.key?.id || "ok"})`);
       return true;
     } catch (e) {
-      console.error(`Send error to ${target}:`, e.message);
+      await logWaDiagnostic("WARN", `Send failed to ${target}: ${e.message}`);
     }
   }
   return false;
@@ -333,7 +352,7 @@ async function startWhatsAppBot() {
     if (connection === "open") {
       waStatus = "ACTIVE";
       latestQrString = null;
-      console.log("✅ Service B: WhatsApp Smart Knowledge & Ordering Bot ACTIVE (Anti-Ban Mode)!");
+      await logWaDiagnostic("INFO", "Service B WhatsApp Bot ACTIVE 24x7 (Anti-Ban + Self-Chat + @lid Ready)");
       await syncWaHealth();
       await getOutletContext(true).catch(() => {});
       await flushPendingOrderLifecycles();
@@ -348,15 +367,21 @@ async function startWhatsAppBot() {
   });
 
   sock.ev.on("messages.upsert", async ({ messages, type }) => {
-    if (type !== "notify") return;
+    // Handle both 'notify' (external customers) and 'append' (owner's primary phone self-chat sync)
+    if (type !== "notify" && type !== "append") return;
+
+    const myNormalizedJid = sock?.user?.id ? jidNormalizedUser(sock.user.id) : `${WA_BUSINESS_PHONE}@s.whatsapp.net`;
+    const myNormalizedLid = sock?.user?.lid ? jidNormalizedUser(sock.user.lid) : "";
+
     for (const msg of messages) {
       try {
         if (!msg.message) continue;
+
         const msgId = msg.key.id;
         if (msgId && processedMsgIds.has(msgId)) continue;
         if (msgId) {
           processedMsgIds.add(msgId);
-          if (processedMsgIds.size > 500) {
+          if (processedMsgIds.size > 800) {
             const first = processedMsgIds.values().next().value;
             processedMsgIds.delete(first);
           }
@@ -365,13 +390,18 @@ async function startWhatsAppBot() {
         const jid = msg.key.remoteJid;
         if (!jid || jid.endsWith("@g.us") || jid === "status@broadcast") continue;
 
-        const now = Date.now();
-        const lastAt = lastReplyAtByUser.get(jid) || 0;
-        if (now - lastAt < MIN_USER_COOLDOWN_MS) continue;
-        lastReplyAtByUser.set(jid, now);
+        const normJid = jidNormalizedUser(jid);
+        const isSelfChat = normJid === myNormalizedJid || (myNormalizedLid && normJid === myNormalizedLid);
+
+        // If type is 'append', only allow recent (< 45s old) self-chat test messages
+        if (type === "append") {
+          const tsSec = Number(msg.messageTimestamp || 0);
+          const ageSec = tsSec ? Math.floor(Date.now() / 1000) - tsSec : 0;
+          if (!isSelfChat || ageSec > 45) continue;
+        }
 
         const altJid = msg.key.remoteJidAlt || msg.key.participant || null;
-        const replyTarget = altJid && altJid.endsWith("@s.whatsapp.net") ? altJid : jid;
+        const replyTarget = altJid && altJid.endsWith("@s.whatsapp.net") ? jidNormalizedUser(altJid) : normJid;
 
         const text = (
           msg.message.conversation ||
@@ -382,7 +412,7 @@ async function startWhatsAppBot() {
         ).trim();
         if (!text) continue;
 
-        // Ignore bot's own outgoing replies to prevent self-loop, while allowing owner's self-chat test commands
+        // Prevent self-reply loop on bot's own outgoing templates
         const isBotOwnReply =
           msg.key.fromMe &&
           (text.startsWith("🙏 *வணக்கம்") ||
@@ -396,18 +426,27 @@ async function startWhatsAppBot() {
             text.startsWith("❌ மன்னிக்கவும்") ||
             text.startsWith("🎉 *Razorpay"));
         if (isBotOwnReply) continue;
-        if (msg.key.fromMe && !/^(hi+|hello+|hey+|vanakkam|வணக்கம்|start|menu|மெனு|order|shows*menu|time|address|delivery|d+s*[xX*]s*d+)$/i.test(text)) continue;
 
-        console.log(`💬 Incoming from ${jid} (replyTo: ${replyTarget}): "${text}"`);
+        if (msg.key.fromMe && !isSelfChat) continue;
+        if (msg.key.fromMe && !/^(hi+|hello+|hey+|vanakkam|வணக்கம்|start|menu|மெனு|order|show\s*menu|time|address|delivery|\d+\s*[xX*]\s*\d+)$/i.test(text)) {
+          continue;
+        }
+
+        const now = Date.now();
+        const lastAt = lastReplyAtByUser.get(normJid) || 0;
+        if (now - lastAt < MIN_USER_COOLDOWN_MS) continue;
+        lastReplyAtByUser.set(normJid, now);
+
+        await logWaDiagnostic("INFO", `Incoming (${type}, fromMe=${Boolean(msg.key.fromMe)}) from ${normJid}: "${text}"`);
         const ctx = await getOutletContext();
 
         if (/^(hi+|hello+|hey+|vanakkam|வணக்கம்|start)$/i.test(text)) {
-          await sendHumanReply(replyTarget, formatWelcomeInvitation(ctx), jid, msg.key);
+          await sendHumanReply(replyTarget, formatWelcomeInvitation(ctx), normJid, msg);
           continue;
         }
 
         if (/^(menu|மெனு|order|show\s*menu)$/i.test(text)) {
-          await sendHumanReply(replyTarget, formatLiveMenuMessage(ctx), jid, msg.key);
+          await sendHumanReply(replyTarget, formatLiveMenuMessage(ctx), normJid, msg);
           continue;
         }
 
@@ -456,8 +495,8 @@ async function startWhatsAppBot() {
               `⏳ *ஆர்டர் பெறப்பட்டது (#${orderNum})!*\n\n${summary}\n*மொத்தம்: ₹${total}*\n\n` +
               `🔔 *ரெஸ்டாரண்ட் கன்ஃபர்மேஷனுக்காகக் காத்திருக்கவும் (Waiting for Restaurant Confirmation)...*\n` +
               `ஹோட்டல் உங்கள் ஆர்டரை ஏற்றுக்கொண்டவுடன் *Razorpay Payment Link* அனுப்பப்படும். பேமெண்ட் உறுதி செய்யப்பட்ட பிறகே சமையல் தொடங்கும்.`,
-              jid,
-              msg.key
+              normJid,
+              msg
             );
             continue;
           }
@@ -465,11 +504,11 @@ async function startWhatsAppBot() {
 
         const kbAnswer = buildSmartKnowledgeReply(text, ctx);
         if (kbAnswer) {
-          await sendHumanReply(replyTarget, kbAnswer, jid, msg.key);
+          await sendHumanReply(replyTarget, kbAnswer, normJid, msg);
           continue;
         }
 
-        await sendHumanReply(replyTarget, formatWelcomeInvitation(ctx), jid, msg.key);
+        await sendHumanReply(replyTarget, formatWelcomeInvitation(ctx), normJid, msg);
       } catch (err) {
         console.error("Message handler error:", err.message);
       }
