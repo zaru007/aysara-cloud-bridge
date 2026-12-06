@@ -19,6 +19,10 @@ const authDir = fs.existsSync(primarySessionDir)
   ? primarySessionDir
   : (fs.existsSync(legacySessionDir) ? legacySessionDir : primarySessionDir);
 
+let cachedCtx = null;
+let cachedCtxAt = 0;
+const CTX_CACHE_TTL_MS = 60000;
+
 async function syncWaHealth(extra = {}) {
   try {
     await db.collection("outlets").doc(OUTLET_ID).collection("settings").doc("cloud_bridge_health").set({
@@ -30,17 +34,22 @@ async function syncWaHealth(extra = {}) {
   } catch (_) {}
 }
 
-async function getOutletContext() {
-  const outletDoc = await db.collection("outlets").doc(OUTLET_ID).get();
+async function getOutletContext(forceRefresh = false) {
+  if (!forceRefresh && cachedCtx && Date.now() - cachedCtxAt < CTX_CACHE_TTL_MS) {
+    return cachedCtx;
+  }
+  const [outletDoc, kbDoc, menuSnap] = await Promise.all([
+    db.collection("outlets").doc(OUTLET_ID).get(),
+    db.collection("outlets").doc(OUTLET_ID).collection("settings").doc("whatsapp_knowledge_base").get(),
+    db.collection("outlets").doc(OUTLET_ID).collection("menuItems").get()
+  ]);
   const outlet = outletDoc.exists ? outletDoc.data() : {};
-  const kbDoc = await db.collection("outlets").doc(OUTLET_ID).collection("settings").doc("whatsapp_knowledge_base").get();
   const kb = kbDoc.exists ? kbDoc.data() : {};
-  const menuSnap = await db.collection("outlets").doc(OUTLET_ID).collection("menuItems").get();
   const menu = menuSnap.docs
     .map(d => ({ id: d.id, ...d.data() }))
     .filter(m => m.inStock !== false && m.available !== false);
 
-  return {
+  cachedCtx = {
     hotelName: outlet.name || "Fathima Hotel",
     address: kb.address || outlet.address || "Main Road, Tamil Nadu",
     timings: kb.timings || "11:30 AM – 11:00 PM (All Days)",
@@ -48,6 +57,8 @@ async function getOutletContext() {
     specialNote: kb.specialNote || "Fresh Halal Biryani, Parotta & South Indian Specials.",
     menu
   };
+  cachedCtxAt = Date.now();
+  return cachedCtx;
 }
 
 function formatWelcomeInvitation(ctx) {
@@ -144,17 +155,21 @@ function formatLiveMenuMessage(ctx) {
   );
 }
 
-async function sendHumanReply(jid, text) {
+async function sendHumanReply(jid, text, fallbackJid = null) {
   if (!sock) return false;
-  try {
-    await sock.sendPresenceUpdate("composing", jid);
-    await new Promise(r => setTimeout(r, 900));
-    await sock.sendMessage(jid, { text });
-    return true;
-  } catch (e) {
-    console.error("Send error:", e.message);
-    return false;
+  const targets = [jid];
+  if (fallbackJid && fallbackJid !== jid) targets.push(fallbackJid);
+
+  for (const target of targets) {
+    try {
+      await sock.sendMessage(target, { text });
+      console.log(`📤 Sent reply to ${target}`);
+      return true;
+    } catch (e) {
+      console.error(`Send error to ${target}:`, e.message);
+    }
   }
+  return false;
 }
 
 const processingOrderDocs = new Set();
@@ -268,6 +283,7 @@ async function startWhatsAppBot() {
       latestQrString = null;
       console.log("✅ Service B: WhatsApp Smart Knowledge & Ordering Bot ACTIVE 24x7!");
       await syncWaHealth();
+      await getOutletContext(true).catch(() => {});
       await flushPendingOrderLifecycles();
     }
     if (connection === "close") {
@@ -287,29 +303,31 @@ async function startWhatsAppBot() {
         const jid = msg.key.remoteJid;
         if (!jid || jid.endsWith("@g.us") || jid === "status@broadcast") continue;
 
+        const altJid = msg.key.remoteJidAlt || msg.key.participant || null;
+        const replyTarget = altJid && altJid.endsWith("@s.whatsapp.net") ? altJid : jid;
+
         const text = (
           msg.message.conversation ||
           msg.message.extendedTextMessage?.text ||
+          msg.message.buttonsResponseMessage?.selectedDisplayText ||
+          msg.message.listResponseMessage?.title ||
           ""
         ).trim();
         if (!text) continue;
 
-        console.log(`💬 Incoming from ${jid}: "${text}"`);
+        console.log(`💬 Incoming from ${jid} (replyTo: ${replyTarget}): "${text}"`);
         const ctx = await getOutletContext();
 
-        // Step 1: Greeting ("Hi" / "Hello" / "Vanakkam" / "Start") -> Invitation Card with Click Here for Menu
         if (/^(hi+|hello+|hey+|vanakkam|வணக்கம்|start)$/i.test(text)) {
-          await sendHumanReply(jid, formatWelcomeInvitation(ctx));
+          await sendHumanReply(replyTarget, formatWelcomeInvitation(ctx), jid);
           continue;
         }
 
-        // Step 2: Menu Request ("Menu" / "Order") -> Category-grouped Live Menu
         if (/^(menu|மெனு|order|show\s*menu)$/i.test(text)) {
-          await sendHumanReply(jid, formatLiveMenuMessage(ctx));
+          await sendHumanReply(replyTarget, formatLiveMenuMessage(ctx), jid);
           continue;
         }
 
-        // Step 3: Compact Cart Order Pattern e.g. "1x2, 3x1" -> 5-Step POS Hold & Razorpay Flow
         const orderMatches = [...text.matchAll(/(\d+)\s*[xX*]\s*(\d+)/g)];
         if (orderMatches.length > 0 && ctx.menu.length > 0) {
           const selectedItems = [];
@@ -331,14 +349,14 @@ async function startWhatsAppBot() {
           }
 
           if (selectedItems.length > 0) {
-            const phone = jid.split("@")[0];
+            const phone = replyTarget.split("@")[0];
             const orderNum = `WA-${String(Math.floor(1000 + Math.random() * 9000))}`;
             await db.collection("outlets").doc(OUTLET_ID).collection("orders").add({
               orderNumber: orderNum,
               source: "WHATSAPP",
               orderType: "ONLINE",
               customerPhone: phone,
-              customerWhatsappId: jid,
+              customerWhatsappId: replyTarget,
               customerName: msg.pushName || `WA ${phone.slice(-4)}`,
               items: selectedItems,
               total,
@@ -351,24 +369,23 @@ async function startWhatsAppBot() {
 
             const summary = selectedItems.map(i => `• ${i.name} x ${i.quantity} = ₹${i.price * i.quantity}`).join("\n");
             await sendHumanReply(
-              jid,
+              replyTarget,
               `⏳ *ஆர்டர் பெறப்பட்டது (#${orderNum})!*\n\n${summary}\n*மொத்தம்: ₹${total}*\n\n` +
               `🔔 *ரெஸ்டாரண்ட் கன்ஃபர்மேஷனுக்காகக் காத்திருக்கவும் (Waiting for Restaurant Confirmation)...*\n` +
-              `ஹோட்டல் உங்கள் ஆர்டரை ஏற்றுக்கொண்டவுடன் *Razorpay Payment Link* அனுப்பப்படும். பேமெண்ட் உறுதி செய்யப்பட்ட பிறகே சமையல் தொடங்கும்.`
+              `ஹோட்டல் உங்கள் ஆர்டரை ஏற்றுக்கொண்டவுடன் *Razorpay Payment Link* அனுப்பப்படும். பேமெண்ட் உறுதி செய்யப்பட்ட பிறகே சமையல் தொடங்கும்.`,
+              jid
             );
             continue;
           }
         }
 
-        // Step 4: Smart Knowledge Base Q&A (Time, Address, Delivery, Dish Search)
         const kbAnswer = buildSmartKnowledgeReply(text, ctx);
         if (kbAnswer) {
-          await sendHumanReply(jid, kbAnswer);
+          await sendHumanReply(replyTarget, kbAnswer, jid);
           continue;
         }
 
-        // Step 5: Clean Compact Fallback
-        await sendHumanReply(jid, formatWelcomeInvitation(ctx));
+        await sendHumanReply(replyTarget, formatWelcomeInvitation(ctx), jid);
       } catch (err) {
         console.error("Message handler error:", err.message);
       }
