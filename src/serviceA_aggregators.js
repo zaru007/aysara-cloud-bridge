@@ -775,7 +775,7 @@ async function executePortalCommand(cmdDoc) {
     for (const p of targets) {
       if (p === "ZOMATO") {
         if (cmd.action === "STORE_ONLINE_TOGGLE" || cmd.action === "SET_STORE_STATUS" || cmd.action === "TOGGLE_STORE") {
-          const isOpen = cmd.inStock === true || cmd.isOpen === true || cmd.status === "OPEN";
+          const isOpen = cmd.storeOnline === true || cmd.inStock === true || cmd.isOpen === true || cmd.status === "OPEN";
           const authPath = path.join(__dirname, "../sessions/zomato-auth.json");
           if (!fs.existsSync(authPath)) {
             results.ZOMATO = "ZOMATO_NOT_CONNECTED";
@@ -817,7 +817,8 @@ async function executePortalCommand(cmdDoc) {
           await page.waitForTimeout(2000);
           results.SWIGGY = "APPLIED_SYNC_STORE";
         } else if (cmd.action === "STORE_ONLINE_TOGGLE" || cmd.action === "SET_STORE_STATUS" || cmd.action === "TOGGLE_STORE") {
-          const isOpen = cmd.inStock === true || cmd.isOpen === true || cmd.status === "OPEN";
+          const isOpen = cmd.storeOnline === true || cmd.inStock === true || cmd.isOpen === true || cmd.status === "OPEN";
+          manualStoreOverride.SWIGGY = Boolean(isOpen);
           const toggleBtn = page.locator(`button:has-text("${isOpen ? "Online" : "Offline"}"), [role="switch"]`).first();
           if (await toggleBtn.isVisible({ timeout: 2500 }).catch(() => false)) await toggleBtn.click();
           portalDiagnostics.SWIGGY.storeOnline = isOpen;
