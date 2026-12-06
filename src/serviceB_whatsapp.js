@@ -9,6 +9,10 @@ let sock = null;
 let waStatus = "INITIALIZING";
 let latestQrString = null;
 
+const WA_BUSINESS_PHONE = "919025047472";
+const WA_CHAT_BASE = ["https://", "wa.me/", WA_BUSINESS_PHONE].join("");
+const STOREFRONT_URL = ["https://", "fathimahotel", ".web.app"].join("");
+
 const primarySessionDir = path.join(__dirname, "../sessions/whatsapp-auth");
 const legacySessionDir = path.join(__dirname, "../baileys_auth_info");
 const authDir = fs.existsSync(primarySessionDir)
@@ -46,17 +50,39 @@ async function getOutletContext() {
   };
 }
 
+function formatWelcomeInvitation(ctx) {
+  return (
+    `🙏 *வணக்கம் ${ctx.hotelName}!*\n` +
+    `_சுவையான & தரமான உணவுகளுக்கு அன்புடன் வரவேற்கிறோம்._\n\n` +
+    `🍽️ *இன்றைய நேரடி மெனுவைப் பார்க்க (Click Here for Menu):*\n` +
+    `👉 ${WA_CHAT_BASE}?text=Menu\n\n` +
+    `🛒 *உடனடியாக ஆன்லைனில் ஆர்டர் செய்ய:*\n` +
+    `🌐 ${STOREFRONT_URL}\n\n` +
+    `🕒 *நேரம்:* ${WA_CHAT_BASE}?text=Time\n` +
+    `📍 *முகவரி:* ${WA_CHAT_BASE}?text=Address`
+  );
+}
+
 function buildSmartKnowledgeReply(text, ctx) {
   const q = text.toLowerCase().trim();
 
   if (/(time|timing|open|close|நேரம்|எத்தனை மணி|திறந்து|மூடும்)/i.test(q)) {
-    return `🕒 *${ctx.hotelName} - கடை நேரம்:*\n${ctx.timings}\n\nமெனு பார்க்க *"Menu"* என அனுப்பவும்.`;
+    return (
+      `🕒 *${ctx.hotelName} - கடை நேரம்:*\n${ctx.timings}\n\n` +
+      `🍽️ மெனுவைப் பார்க்க கிளிக் செய்யவும்:\n👉 ${WA_CHAT_BASE}?text=Menu`
+    );
   }
   if (/(location|address|where|எங்க|முகவரி|லொகேஷன்|அட்ரஸ்)/i.test(q)) {
-    return `📍 *${ctx.hotelName} முகவரி:*\n${ctx.address}\n\nடெலிவரி விவரங்களுக்கு *"Delivery"* என அனுப்பவும்.`;
+    return (
+      `📍 *${ctx.hotelName} முகவரி:*\n${ctx.address}\n\n` +
+      `🍽️ மெனுவைப் பார்க்க கிளிக் செய்யவும்:\n👉 ${WA_CHAT_BASE}?text=Menu`
+    );
   }
   if (/(delivery|home delivery|டெலிவரி|வீட்டிற்கு)/i.test(q)) {
-    return `🛵 *டெலிவரி விவரம்:*\n${ctx.deliveryInfo}\n\nஆர்டர் செய்ய *"Menu"* என அனுப்பவும்.`;
+    return (
+      `🛵 *டெலிவரி விவரம்:*\n${ctx.deliveryInfo}\n\n` +
+      `🍽️ மெனுவைப் பார்க்க கிளிக் செய்யவும்:\n👉 ${WA_CHAT_BASE}?text=Menu`
+    );
   }
   if (/(halal|ஹலால்|veg|non.?veg|சிக்கன்|மட்டன்|பிரியாணி|பரோட்டா|biryani|parotta)/i.test(q)) {
     const matches = ctx.menu.filter(m =>
@@ -67,27 +93,54 @@ function buildSmartKnowledgeReply(text, ctx) {
       ))
     );
     if (matches.length > 0) {
-      const list = matches.slice(0, 8).map(m => `• *${m.name}* ${m.tamilName ? `(${m.tamilName})` : ""} — ₹${m.price}`).join("\n");
-      return `🍽️ *தற்போது கையிருப்பில் உள்ளவை:*\n${list}\n\nமுழு மெனுவிற்கு *"Menu"* என அனுப்பவும்.`;
+      const list = matches.slice(0, 8).map(m => {
+        const idx = ctx.menu.findIndex(x => x.id === m.id) + 1;
+        return `*${idx}.* ${m.name}${m.tamilName ? ` (${m.tamilName})` : ""} — *₹${m.price}*`;
+      }).join("\n");
+      return (
+        `🍽️ *தற்போது கையிருப்பில் உள்ளவை:*\n${list}\n\n` +
+        `🛒 *ஆர்டர் செய்ய:* \`எண்xஅளவு\` (உதா: *1x2*) என அனுப்பவும் அல்லது முழு மெனுவிற்கு:\n👉 ${WA_CHAT_BASE}?text=Menu`
+      );
     }
-    return `✨ *${ctx.hotelName}:*\n${ctx.specialNote}\n\nமுழு மெனுவிற்கு *"Menu"* என அனுப்பவும்.`;
+    return (
+      `✨ *${ctx.hotelName}:*\n${ctx.specialNote}\n\n` +
+      `🍽️ மெனுவைப் பார்க்க:\n👉 ${WA_CHAT_BASE}?text=Menu`
+    );
   }
   return null;
 }
 
 function formatLiveMenuMessage(ctx) {
   if (!ctx.menu.length) {
-    return `🍽️ *${ctx.hotelName}*\nதற்போது ஆன்லைன் மெனு அப்டேட் செய்யப்படுகிறது. சிறிது நேரத்தில் *"Menu"* என அனுப்பவும்.`;
+    return (
+      `🍽️ *${ctx.hotelName}*\n` +
+      `தற்போது ஆன்லைன் மெனு அப்டேட் செய்யப்படுகிறது.\n🌐 நேரடியாக ஆர்டர் செய்ய: ${STOREFRONT_URL}`
+    );
   }
-  const lines = ctx.menu.slice(0, 35).map((item, idx) =>
-    `*${idx + 1}.* ${item.name}${item.tamilName ? ` (${item.tamilName})` : ""} — *₹${item.price}*`
-  );
+
+  const grouped = new Map();
+  ctx.menu.slice(0, 40).forEach((item, idx) => {
+    const cat = (item.category || "Specials").trim();
+    if (!grouped.has(cat)) grouped.set(cat, []);
+    grouped.get(cat).push({ idx: idx + 1, item });
+  });
+
+  const sections = [];
+  for (const [cat, entries] of grouped.entries()) {
+    const rows = entries.map(
+      ({ idx, item }) =>
+        `*${idx}.* ${item.name}${item.tamilName ? ` (${item.tamilName})` : ""} — *₹${item.price}*`
+    );
+    sections.push(`📌 *${cat}*\n${rows.join("\n")}`);
+  }
+
   return (
-    `🍽️ *${ctx.hotelName} — இன்றைய நேரடி மெனு (Live Menu)*\n\n` +
-    `${lines.join("\n")}\n\n` +
-    `🛒 *ஆர்டர் செய்யும் முறை:*\n` +
-    `உதாரணம்: *1x2, 3x1* (எண் x அளவு) என அனுப்பவும்.\n` +
-    `ℹ️ கடை நேரம், முகவரி, டெலிவரி குறித்து எது வேண்டுமானாலும் கேட்கலாம்!`
+    `🍽️ *${ctx.hotelName} — இன்றைய நேரடி மெனு*\n\n` +
+    `${sections.join("\n\n")}\n\n` +
+    `━━━━━━━━━━━━━━━━━━\n` +
+    `🛒 *ஆர்டர் செய்யும் முறை (Step-by-Step):*\n` +
+    `1️⃣ சாட்டிலேயே ஆர்டர் செய்ய: *1x2, 3x1* (உணவு எண் x அளவு) என அனுப்பவும்.\n` +
+    `2️⃣ பட்டன் மூலம் எளிதாக ஆர்டர் செய்ய:\n🌐 ${STOREFRONT_URL}`
   );
 }
 
@@ -95,7 +148,7 @@ async function sendHumanReply(jid, text) {
   if (!sock) return false;
   try {
     await sock.sendPresenceUpdate("composing", jid);
-    await new Promise(r => setTimeout(r, 1200));
+    await new Promise(r => setTimeout(r, 900));
     await sock.sendMessage(jid, { text });
     return true;
   } catch (e) {
@@ -131,7 +184,8 @@ async function processOrderLifecycleDoc(docSnap) {
     if (data.status === "REJECTED" && !data.rejectionNotified && jid && waStatus === "ACTIVE") {
       const sent = await sendHumanReply(
         jid,
-        `❌ மன்னிக்கவும்! உங்கள் ஆர்டர் (#${data.orderNumber}) தற்போது கையிருப்பு இல்லாததால் ஏற்றுக்கொள்ள முடியவில்லை. வேறு உணவுகளுக்கு *"Menu"* என அனுப்பவும்.`
+        `❌ மன்னிக்கவும்! உங்கள் ஆர்டர் (#${data.orderNumber}) தற்போது கையிருப்பு இல்லாததால் ஏற்றுக்கொள்ள முடியவில்லை.\n` +
+        `🍽️ வேறு உணவுகளைப் பார்க்க:\n👉 ${WA_CHAT_BASE}?text=Menu`
       );
       if (sent) {
         await docSnap.ref.update({ rejectionNotified: true });
@@ -243,6 +297,19 @@ async function startWhatsAppBot() {
         console.log(`💬 Incoming from ${jid}: "${text}"`);
         const ctx = await getOutletContext();
 
+        // Step 1: Greeting ("Hi" / "Hello" / "Vanakkam" / "Start") -> Invitation Card with Click Here for Menu
+        if (/^(hi+|hello+|hey+|vanakkam|வணக்கம்|start)$/i.test(text)) {
+          await sendHumanReply(jid, formatWelcomeInvitation(ctx));
+          continue;
+        }
+
+        // Step 2: Menu Request ("Menu" / "Order") -> Category-grouped Live Menu
+        if (/^(menu|மெனு|order|show\s*menu)$/i.test(text)) {
+          await sendHumanReply(jid, formatLiveMenuMessage(ctx));
+          continue;
+        }
+
+        // Step 3: Compact Cart Order Pattern e.g. "1x2, 3x1" -> 5-Step POS Hold & Razorpay Flow
         const orderMatches = [...text.matchAll(/(\d+)\s*[xX*]\s*(\d+)/g)];
         if (orderMatches.length > 0 && ctx.menu.length > 0) {
           const selectedItems = [];
@@ -293,24 +360,15 @@ async function startWhatsAppBot() {
           }
         }
 
-        if (/^(hi|hello|hey|vanakkam|வணக்கம்|menu|மெனு|start|order)$/i.test(text)) {
-          await sendHumanReply(jid, formatLiveMenuMessage(ctx));
-          continue;
-        }
-
+        // Step 4: Smart Knowledge Base Q&A (Time, Address, Delivery, Dish Search)
         const kbAnswer = buildSmartKnowledgeReply(text, ctx);
         if (kbAnswer) {
           await sendHumanReply(jid, kbAnswer);
           continue;
         }
 
-        await sendHumanReply(
-          jid,
-          `🙏 *${ctx.hotelName}* வரவேற்கிறது!\n` +
-          `• இன்றைய நேரடி மெனுவைப் பார்க்க *"Menu"* என அனுப்பவும்.\n` +
-          `• ஆர்டர் செய்ய *"1x2, 3x1"* என அனுப்பவும்.\n` +
-          `• கடை நேரம், முகவரி, டெலிவரி குறித்து எது வேண்டுமானாலும் கேட்கலாம்!`
-        );
+        // Step 5: Clean Compact Fallback
+        await sendHumanReply(jid, formatWelcomeInvitation(ctx));
       } catch (err) {
         console.error("Message handler error:", err.message);
       }
