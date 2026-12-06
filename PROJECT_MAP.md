@@ -57,6 +57,7 @@
 3. **Targeted Edits Only:** Never blindly overwrite unrelated services or existing order/menu flows.
 4. **No `pm2 restart` Inside JS:** Always restart PM2 from shell and verify with `pm2 logs`.
 5. **WARP Proxy (`127.0.0.1:40000`) & `zat` Cookie:** Ensure aggregator requests route through WARP SOCKS5 proxy with valid session headers.
+6. **Print Queue & Aggregator Status Display Rules:** Unprinted/failed print queue jobs auto-clear after **1 hour (60 mins)** to prevent stale slips from printing late; already-printed KOTs never auto-reprint; header/pill shows compact `Swiggy Offline` / `Zomato Offline` while full schedule/timing details appear inside the Hub.
 
 ---
 
