@@ -729,15 +729,23 @@ async function executePortalCommand(cmdDoc) {
 
       try {
         const menuCol = db.collection("outlets").doc(OUTLET_ID).collection("aggregator_menu");
+        const filterPlat = cmd.platform ? String(cmd.platform).toUpperCase() : null;
         if (cmd.action === "CATEGORY_STOCK_TOGGLE" && cmd.categoryName) {
           const snap = await menuCol.where("category", "==", cmd.categoryName).get();
           const batch = db.batch();
-          snap.docs.forEach(d => batch.update(d.ref, { inStock: nextInStock, updatedAt: admin.firestore.FieldValue.serverTimestamp() }));
-          if (!snap.empty) await batch.commit();
+          snap.docs.forEach(d => {
+            const dp = String(d.data().platform || "").toUpperCase();
+            if (!filterPlat || dp === filterPlat) {
+              batch.update(d.ref, { inStock: nextInStock, updatedAt: admin.firestore.FieldValue.serverTimestamp() });
+            }
+          });
+          await batch.commit();
         } else if (itemNames.length > 0) {
           for (const nm of itemNames) {
             const snap = await menuCol.where("name", "==", nm).get();
             for (const d of snap.docs) {
+              const dp = String(d.data().platform || "").toUpperCase();
+              if (filterPlat && dp !== filterPlat) continue;
               if (cmd.action === "DELETE_MENU_ITEM") await d.ref.delete();
               else if (cmd.action === "UPDATE_MENU_ITEM") await d.ref.update({ basePrice: Number(cmd.basePrice || d.data().basePrice || 0), inStock: nextInStock, updatedAt: admin.firestore.FieldValue.serverTimestamp() });
               else await d.ref.update({ inStock: nextInStock, updatedAt: admin.firestore.FieldValue.serverTimestamp() });
