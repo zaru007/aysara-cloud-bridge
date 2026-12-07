@@ -661,6 +661,91 @@ async function pullPlatformCatalog(platform) {
   return await saveSyncedCatalogToFirestore(platform, collected);
 }
 
+
+function isVisibleModeEnabled() {
+  return process.env.HEADLESS_FALSE === "1" || process.env.UI_VISIBLE_MODE === "1" || process.env.VISIBLE_BROWSER === "1";
+}
+
+async function inspectHeadlessDomCandidates(url, keywords = ["accept", "reject", "ready", "out of stock"]) {
+  const { chromium } = require("playwright");
+  let browser = null;
+  try {
+    browser = await chromium.launch({ headless: true, args: ["--no-sandbox", "--disable-dev-shm-usage"] });
+    const page = await browser.newPage();
+    await page.goto(url, { waitUntil: "domcontentloaded", timeout: 15000 }).catch(() => {});
+    const found = await page.evaluate((kws) => {
+      const els = Array.from(document.querySelectorAll("button, [role=button], [role=radio], [role=option], label, select, input"));
+      return els
+        .map(el => ({
+          tag: el.tagName.toLowerCase(),
+          text: (el.innerText || el.value || el.getAttribute("aria-label") || "").trim().slice(0, 80),
+          role: el.getAttribute("role") || ""
+        }))
+        .filter(item => item.text && kws.some(k => item.text.toLowerCase().includes(k)))
+        .slice(0, 25);
+    }, keywords);
+    return found;
+  } catch (e) {
+    return [{ error: e.message }];
+  } finally {
+    if (browser) await browser.close().catch(() => {});
+  }
+}
+
+async function runVisiblePortalStep(platform, stepAction, meta = {}) {
+  const targetPage = activePages[platform];
+  const visible = isVisibleModeEnabled();
+  if (!targetPage || targetPage.isClosed()) {
+    return {
+      ok: false,
+      visibleMode: visible,
+      reason: "NO_ACTIVE_PAGE",
+      message: "Open browser page not attached yet (" + platform + ")"
+    };
+  }
+  try {
+    await targetPage.bringToFront().catch(() => {});
+    if (stepAction === "ACCEPT_ORDER") {
+      const btn = targetPage.locator("button:has-text('Accept'), button:has-text('Confirm')").first();
+      if (await btn.isVisible({ timeout: 2500 }).catch(() => false)) {
+        await btn.click();
+        return { ok: true, visibleMode: visible, stage: "ACCEPTED_CLICKED" };
+      }
+      return { ok: false, visibleMode: visible, stage: "ACCEPT_BTN_NOT_FOUND" };
+    }
+    if (stepAction === "REJECT_ORDER") {
+      const rejBtn = targetPage.locator("button:has-text('Reject'), button:has-text('Decline')").first();
+      if (await rejBtn.isVisible({ timeout: 2500 }).catch(() => false)) {
+        await rejBtn.click();
+        await targetPage.waitForTimeout(400);
+        const reasonText = meta.rejectReason || "Out of Stock";
+        const reasonOpt = targetPage.locator("button:has-text('Out of Stock'), label:has-text('Out of Stock'), [role=option]:has-text('Out of Stock'), text=/out of stock/i").first();
+        if (await reasonOpt.isVisible({ timeout: 2000 }).catch(() => false)) {
+          await reasonOpt.click();
+          await targetPage.waitForTimeout(300);
+        }
+        const confirmBtn = targetPage.locator("button:has-text('Confirm'), button:has-text('Submit'), button:has-text('Reject')").last();
+        if (await confirmBtn.isVisible({ timeout: 2000 }).catch(() => false)) {
+          await confirmBtn.click();
+        }
+        return { ok: true, visibleMode: visible, stage: "REJECT_WITH_REASON_OUT_OF_STOCK" };
+      }
+      return { ok: false, visibleMode: visible, stage: "REJECT_BTN_NOT_FOUND" };
+    }
+    if (stepAction === "MARK_READY") {
+      const readyBtn = targetPage.locator("button:has-text('Food Ready'), button:has-text('Ready')").first();
+      if (await readyBtn.isVisible({ timeout: 2500 }).catch(() => false)) {
+        await readyBtn.click();
+        return { ok: true, visibleMode: visible, stage: "READY_CLICKED" };
+      }
+      return { ok: false, visibleMode: visible, stage: "READY_BTN_NOT_FOUND" };
+    }
+    return { ok: false, visibleMode: visible, stage: "UNSUPPORTED_STEP" };
+  } catch (err) {
+    return { ok: false, visibleMode: visible, stage: "STEP_ERROR", error: err.message };
+  }
+}
+
 async function executePortalCommand(cmdDoc) {
   const cmd = cmdDoc.data();
   const targets = cmd.platforms || ["SWIGGY", "ZOMATO"];
