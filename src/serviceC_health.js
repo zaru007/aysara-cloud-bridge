@@ -1,31 +1,56 @@
 const os = require("os");
-const { db, admin, OUTLET_ID } = require("./firebase");
+const fs = require("fs");
+const { db, rtdb, admin, OUTLET_ID } = require("./firebase");
 
-async function reportHealthAndPreventIdle() {
+async function reportHealth() {
   try {
     const totalMem = os.totalmem();
     const freeMem = os.freemem();
     const usedMemPct = Math.round(((totalMem - freeMem) / totalMem) * 100);
     const loadAvg = os.loadavg()[0].toFixed(2);
     const uptimeHours = (os.uptime() / 3600).toFixed(1);
+    const hasWhatsapp = fs.existsSync("/home/ubuntu/aysara-cloud-bridge/sessions/whatsapp-auth/creds.json");
+    const nowMs = Date.now();
+    const waStatus = hasWhatsapp ? "ACTIVE" : "NEEDS_QR";
 
-    let checksum = 0;
-    for (let i = 0; i < 250000; i++) checksum += Math.sqrt(i);
-
-    await db.collection("outlets").doc(OUTLET_ID).collection("settings").doc("cloud_bridge_health").set({
+    await rtdb.ref(`outlets/${OUTLET_ID}/live/bridge_health`).set({
       status: "ONLINE",
       ramUsedPercent: usedMemPct,
       cpuLoad1m: Number(loadAvg),
       uptimeHours: Number(uptimeHours),
-      lastHeartbeat: admin.firestore.FieldValue.serverTimestamp(),
-      pulseChecksum: Math.round(checksum)
-    }, { merge: true });
+      whatsappBot: waStatus,
+      whatsappBotStatus: waStatus,
+      services: { whatsappBot: waStatus },
+      lastSeenMs: nowMs,
+      lastHeartbeatMs: nowMs,
+      updatedAt: new Date(nowMs).toISOString()
+    });
 
-    console.log(`💓 Health Pulse OK | RAM: ${usedMemPct}% | CPU: ${loadAvg} | Uptime: ${uptimeHours}h`);
+    if (!global.__fsQuotaBlockedUntil || Date.now() > global.__fsQuotaBlockedUntil) {
+      try {
+        await db.collection("outlets").doc(OUTLET_ID).collection("settings").doc("cloud_bridge_health").set({
+          status: "ONLINE",
+          ramUsedPercent: usedMemPct,
+          cpuLoad1m: Number(loadAvg),
+          uptimeHours: Number(uptimeHours),
+          whatsappBot: waStatus,
+          whatsappBotStatus: waStatus,
+          services: { whatsappBot: waStatus },
+          lastHeartbeat: admin.firestore.FieldValue.serverTimestamp()
+        }, { merge: true });
+      } catch (fsErr) {
+        const msg = String(fsErr && fsErr.message || fsErr || "");
+        if (msg.includes("Quota limit exceeded") || msg.includes("RESOURCE_EXHAUSTED")) {
+          global.__fsQuotaBlockedUntil = Date.now() + 15 * 60 * 1000;
+        }
+      }
+    }
+
+    console.log(`💓 Health Synced | RAM: ${usedMemPct}% | WA: ${waStatus}`);
   } catch (e) {
-    console.error("⚠️ Health pulse error:", e.message);
+    console.error("⚠️ RTDB Health error:", e.message);
   }
 }
 
-reportHealthAndPreventIdle();
-setInterval(reportHealthAndPreventIdle, 60000);
+reportHealth();
+setInterval(reportHealth, 30000);

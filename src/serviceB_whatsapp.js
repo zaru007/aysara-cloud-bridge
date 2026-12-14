@@ -3,15 +3,19 @@ const pino = require("pino");
 const qrcode = require("qrcode-terminal");
 const fs = require("fs");
 const path = require("path");
-const { db, admin, OUTLET_ID } = require("./firebase");
+const { db, rtdb, admin, OUTLET_ID } = require("./firebase");
+const CF_WORKER_BASE_URL = process.env.CF_WORKER_BASE_URL || ["https://", "aysara-pos-api.", "aysarapos", ".workers.dev"].join("");
 
 let sock = null;
 let waStatus = "INITIALIZING";
 let latestQrString = null;
 
 const WA_BUSINESS_PHONE = "919025047472";
-const WA_CHAT_BASE = ["https://", "wa.me/", WA_BUSINESS_PHONE].join("");
-const STOREFRONT_URL = ["https://", "fathimahotel", ".web.app"].join("");
+const OWNER_PHONE = "919865226009";
+const OWNER_JID = `${OWNER_PHONE}@s.whatsapp.net`;
+const STOREFRONT_SHOP_URL = ["https://", "fathimahotel", ".web.app", "/shop"].join("");
+const kbFile = JSON.parse(fs.readFileSync(path.join(__dirname, "../knowledgeBase.json"), "utf8"));
+const DEFAULT_REVIEW_URL = kbFile.mapUrl || "";
 
 const primarySessionDir = path.join(__dirname, "../sessions/whatsapp-auth");
 const legacySessionDir = path.join(__dirname, "../baileys_auth_info");
@@ -25,37 +29,47 @@ const CTX_CACHE_TTL_MS = 60000;
 
 const processedMsgIds = new Set();
 const lastReplyAtByUser = new Map();
-const MIN_USER_COOLDOWN_MS = 1200;
+const MIN_USER_COOLDOWN_MS = 1000;
+
+const REVIEW_DELAY_MS = 10 * 60 * 1000;
+let lastNightlyReportDateStr = "";
 
 function sleep(ms) {
   return new Promise(resolve => setTimeout(resolve, ms));
 }
 
-function getHumanJitterMs(min = 500, max = 1100) {
+function getHumanJitterMs(min = 400, max = 800) {
   return Math.floor(min + Math.random() * (max - min));
 }
 
-async function logWaDiagnostic(level, message) {
-  const time = new Date().toLocaleTimeString("en-IN", { timeZone: "Asia/Kolkata" });
-  console.log(`[${time}] [WHATSAPP] [${level}] ${message}`);
-  try {
-    await db.collection("outlets").doc(OUTLET_ID).collection("settings").doc("cloud_bridge_health").set({
-      "services.whatsappBot": waStatus,
-      lastWhatsappActivity: `[${time}] ${message}`,
-      updatedAt: admin.firestore.FieldValue.serverTimestamp()
-    }, { merge: true });
-  } catch (_) {}
-}
-
 async function syncWaHealth(extra = {}) {
+  const nowMs = Date.now();
+  try {
+    await rtdb.ref(`outlets/${OUTLET_ID}/live/bridge_health`).update({
+      whatsappBot: waStatus,
+      whatsappBotStatus: waStatus,
+      "services/whatsappBot": waStatus,
+      lastSeenMs: nowMs,
+      updatedAt: new Date(nowMs).toISOString(),
+      ...extra
+    });
+  } catch (_) {}
   try {
     await db.collection("outlets").doc(OUTLET_ID).collection("settings").doc("cloud_bridge_health").set({
+      whatsappBot: waStatus,
+      whatsappBotStatus: waStatus,
       "services.whatsappBot": waStatus,
       whatsappQr: latestQrString,
       updatedAt: admin.firestore.FieldValue.serverTimestamp(),
       ...extra
     }, { merge: true });
   } catch (_) {}
+}
+
+async function logWaDiagnostic(level, message) {
+  const time = new Date().toLocaleTimeString("en-IN", { timeZone: "Asia/Kolkata" });
+  console.log(`[${time}] [WHATSAPP-B] [${level}] ${message}`);
+  await syncWaHealth({ lastWhatsappActivity: `[${time}] ${message}` });
 }
 
 async function getOutletContext(forceRefresh = false) {
@@ -71,112 +85,20 @@ async function getOutletContext(forceRefresh = false) {
   const kb = kbDoc.exists ? kbDoc.data() : {};
   const menu = menuSnap.docs
     .map(d => ({ id: d.id, ...d.data() }))
-    .filter(m => m.inStock !== false && m.available !== false);
+    .filter(m => m.inStock !== false && m.available !== false)
+    .sort((a, b) => (a.category || "").localeCompare(b.category || "") || (a.name || "").localeCompare(b.name || ""));
 
   cachedCtx = {
     hotelName: outlet.name || "Fathima Hotel",
-    address: kb.address || outlet.address || "Main Road, Tamil Nadu",
-    timings: kb.timings || "11:30 AM – 11:00 PM (All Days)",
-    deliveryInfo: kb.deliveryInfo || "Home delivery available within 5 km radius.",
-    specialNote: kb.specialNote || "Fresh Halal Biryani, Parotta & South Indian Specials.",
+    address: kb.address || outlet.address || kbFile.address,
+    timings: kb.timings || kbFile.timings,
+    deliveryInfo: kb.deliveryInfo || kbFile.deliveryInfo,
+    specialNote: kb.specialNote || "100% சுத்தமான ஹலால் (Halal) பிரியாணி, பரோட்டா & சவுத் இந்தியன் உணவுகள்.",
+    googleReviewUrl: kb.googleReviewUrl || outlet.googleReviewUrl || DEFAULT_REVIEW_URL,
     menu
   };
   cachedCtxAt = Date.now();
   return cachedCtx;
-}
-
-function formatWelcomeInvitation(ctx) {
-  return (
-    `🙏 *வணக்கம் ${ctx.hotelName}!*\n` +
-    `_சுவையான & தரமான உணவுகளுக்கு அன்புடன் வரவேற்கிறோம்._\n\n` +
-    `🍽️ *இன்றைய நேரடி மெனுவைப் பார்க்க (Click Here for Menu):*\n` +
-    `👉 ${WA_CHAT_BASE}?text=Menu\n\n` +
-    `🛒 *உடனடியாக ஆன்லைனில் ஆர்டர் செய்ய:*\n` +
-    `🌐 ${STOREFRONT_URL}\n\n` +
-    `🕒 *நேரம்:* ${WA_CHAT_BASE}?text=Time\n` +
-    `📍 *முகவரி:* ${WA_CHAT_BASE}?text=Address`
-  );
-}
-
-function buildSmartKnowledgeReply(text, ctx) {
-  const q = text.toLowerCase().trim();
-
-  if (/(time|timing|open|close|நேரம்|எத்தனை மணி|திறந்து|மூடும்)/i.test(q)) {
-    return (
-      `🕒 *${ctx.hotelName} - கடை நேரம்:*\n${ctx.timings}\n\n` +
-      `🍽️ மெனுவைப் பார்க்க கிளிக் செய்யவும்:\n👉 ${WA_CHAT_BASE}?text=Menu`
-    );
-  }
-  if (/(location|address|where|எங்க|முகவரி|லொகேஷன்|அட்ரஸ்)/i.test(q)) {
-    return (
-      `📍 *${ctx.hotelName} முகவரி:*\n${ctx.address}\n\n` +
-      `🍽️ மெனுவைப் பார்க்க கிளிக் செய்யவும்:\n👉 ${WA_CHAT_BASE}?text=Menu`
-    );
-  }
-  if (/(delivery|home delivery|டெலிவரி|வீட்டிற்கு)/i.test(q)) {
-    return (
-      `🛵 *டெலிவரி விவரம்:*\n${ctx.deliveryInfo}\n\n` +
-      `🍽️ மெனுவைப் பார்க்க கிளிக் செய்யவும்:\n👉 ${WA_CHAT_BASE}?text=Menu`
-    );
-  }
-  if (/(halal|ஹலால்|veg|non.?veg|சிக்கன்|மட்டன்|பிரியாணி|பரோட்டா|biryani|parotta)/i.test(q)) {
-    const matches = ctx.menu.filter(m =>
-      q.split(/\s+/).some(word => word.length >= 3 && (
-        (m.name || "").toLowerCase().includes(word) ||
-        (m.tamilName || "").toLowerCase().includes(word) ||
-        (m.category || "").toLowerCase().includes(word)
-      ))
-    );
-    if (matches.length > 0) {
-      const list = matches.slice(0, 8).map(m => {
-        const idx = ctx.menu.findIndex(x => x.id === m.id) + 1;
-        return `*${idx}.* ${m.name}${m.tamilName ? ` (${m.tamilName})` : ""} — *₹${m.price}*`;
-      }).join("\n");
-      return (
-        `🍽️ *தற்போது கையிருப்பில் உள்ளவை:*\n${list}\n\n` +
-        `🛒 *ஆர்டர் செய்ய:* \`எண்xஅளவு\` (உதா: *1x2*) என அனுப்பவும் அல்லது முழு மெனுவிற்கு:\n👉 ${WA_CHAT_BASE}?text=Menu`
-      );
-    }
-    return (
-      `✨ *${ctx.hotelName}:*\n${ctx.specialNote}\n\n` +
-      `🍽️ மெனுவைப் பார்க்க:\n👉 ${WA_CHAT_BASE}?text=Menu`
-    );
-  }
-  return null;
-}
-
-function formatLiveMenuMessage(ctx) {
-  if (!ctx.menu.length) {
-    return (
-      `🍽️ *${ctx.hotelName}*\n` +
-      `தற்போது ஆன்லைன் மெனு அப்டேட் செய்யப்படுகிறது.\n🌐 நேரடியாக ஆர்டர் செய்ய: ${STOREFRONT_URL}`
-    );
-  }
-
-  const grouped = new Map();
-  ctx.menu.slice(0, 40).forEach((item, idx) => {
-    const cat = (item.category || "Specials").trim();
-    if (!grouped.has(cat)) grouped.set(cat, []);
-    grouped.get(cat).push({ idx: idx + 1, item });
-  });
-
-  const sections = [];
-  for (const [cat, entries] of grouped.entries()) {
-    const rows = entries.map(
-      ({ idx, item }) =>
-        `*${idx}.* ${item.name}${item.tamilName ? ` (${item.tamilName})` : ""} — *₹${item.price}*`
-    );
-    sections.push(`📌 *${cat}*\n${rows.join("\n")}`);
-  }
-
-  return (
-    `🍽️ *${ctx.hotelName} — இன்றைய நேரடி மெனு*\n\n` +
-    `${sections.join("\n\n")}\n\n` +
-    `━━━━━━━━━━━━━━━━━━\n` +
-    `🛒 *ஆர்டர் செய்யும் முறை (Step-by-Step):*\n` +
-    `1️⃣ சாட்டிலேயே ஆர்டர் செய்ய: *1x2, 3x1* (உணவு எண் x அளவு) என அனுப்பவும்.\n` +
-    `2️⃣ பட்டன் மூலம் எளிதாக ஆர்டர் செய்ய:\n🌐 ${STOREFRONT_URL}`
-  );
 }
 
 async function resolveLidToPnJid(lidJid) {
@@ -200,38 +122,30 @@ async function resolveLidToPnJid(lidJid) {
 
 async function sendHumanReply(jid, text, fallbackJid = null, rawMsg = null) {
   if (!sock) return false;
-
   const targets = [];
   if (jid) targets.push(jidNormalizedUser(jid));
   if (fallbackJid) {
     const normFallback = jidNormalizedUser(fallbackJid);
     if (!targets.includes(normFallback)) targets.push(normFallback);
   }
-
   for (const t of [...targets]) {
     if (t.endsWith("@lid")) {
       const pnJid = await resolveLidToPnJid(t);
-      if (pnJid && !targets.includes(pnJid)) {
-        targets.unshift(pnJid);
-      }
+      if (pnJid && !targets.includes(pnJid)) targets.unshift(pnJid);
     }
   }
-
   for (const target of targets) {
     try {
       if (rawMsg?.key && !rawMsg.key.fromMe) {
         await sock.readMessages([rawMsg.key]).catch(() => {});
       }
       await sock.sendPresenceUpdate("composing", target).catch(() => {});
-      await sleep(getHumanJitterMs(500, 1000));
+      await sleep(getHumanJitterMs(350, 750));
       await sock.sendPresenceUpdate("paused", target).catch(() => {});
 
-      const sendOpts = { linkPreview: false };
-      const sentObj = await sock.sendMessage(target, { text, ...sendOpts });
-      if (sentObj?.key?.id) {
-        processedMsgIds.add(sentObj.key.id);
-      }
-      await logWaDiagnostic("SUCCESS", `Sent reply to ${target} (id: ${sentObj?.key?.id || "ok"})`);
+      const sentObj = await sock.sendMessage(target, { text, linkPreview: false });
+      if (sentObj?.key?.id) processedMsgIds.add(sentObj.key.id);
+      await logWaDiagnostic("SUCCESS", `Sent automated update to ${target}`);
       return true;
     } catch (e) {
       await logWaDiagnostic("WARN", `Send failed to ${target}: ${e.message}`);
@@ -250,38 +164,39 @@ async function processOrderLifecycleDoc(docSnap) {
   try {
     const data = docSnap.data();
     const jid = data.customerWhatsappId || (data.customerPhone ? `${data.customerPhone.replace(/\D/g, "")}@s.whatsapp.net` : null);
+    const ctx = await getOutletContext();
 
+    // 1. Order Accepted -> Payment Link Alert
     if (data.status === "AWAITING_PAYMENT" && !data.paymentLinkSent && jid && waStatus === "ACTIVE") {
-      const payUrl = data.razorpayPaymentLink || `https://rzp.io/i/${OUTLET_ID.slice(0, 6)}_${data.orderNumber}`;
+      const payUrl = data.razorpayPaymentLink || `${STOREFRONT_SHOP_URL}?payOrder=${docSnap.id}`;
       const sent = await sendHumanReply(
         jid,
         `✅ *உங்கள் ஆர்டர் (#${data.orderNumber}) ஹோட்டலால் ஏற்றுக்கொள்ளப்பட்டது!*\n\n` +
-        `💳 சமையலைத் தொடங்க கீழே உள்ள *Razorpay Payment Link* மூலம் *₹${data.total}* செலுத்தவும்:\n${payUrl}\n\n` +
-        `⏸️ _பேமெண்ட் உறுதி செய்யப்பட்டவுடன் (Payment Acknowledged) உங்கள் ஆர்டர் தானாகவே சமையலறைக்கு அனுப்பப்படும்._`
+        `💳 சமையலைத் தொடங்க கீழே உள்ள லிங்க் மூலம் *₹${data.total}* செலுத்தவும்:\n` +
+        `👉 ${payUrl}\n\n` +
+        `⏸️ _பேமெண்ட் உறுதி செய்யப்பட்டவுடன் உங்கள் ஆர்டர் சமையலறைக்கு (KOT) அனுப்பப்படும்._`
       );
-      if (sent) {
-        await docSnap.ref.update({ paymentLinkSent: true });
-      }
+      if (sent) await docSnap.ref.update({ paymentLinkSent: true });
     }
 
+    // 2. Order Rejected Alert
     if (data.status === "REJECTED" && !data.rejectionNotified && jid && waStatus === "ACTIVE") {
       const sent = await sendHumanReply(
         jid,
-        `❌ மன்னிக்கவும்! உங்கள் ஆர்டர் (#${data.orderNumber}) தற்போது கையிருப்பு இல்லாததால் ஏற்றுக்கொள்ள முடியவில்லை.\n` +
-        `🍽️ வேறு உணவுகளைப் பார்க்க:\n👉 ${WA_CHAT_BASE}?text=Menu`
+        `❌ மன்னிக்கவும்! உங்கள் ஆர்டர் (#${data.orderNumber}) தற்போது ஏற்றுக்கொள்ள முடியவில்லை.\n📞 விவரங்களுக்கு: *${OWNER_PHONE}*`
       );
-      if (sent) {
-        await docSnap.ref.update({ rejectionNotified: true });
-      }
+      if (sent) await docSnap.ref.update({ rejectionNotified: true });
     }
 
-    if (data.paymentStatus === "PAID" && data.status === "CONFIRMED" && !data.kotPrinted) {
+    // 3. Payment Confirmed -> Kitchen KOT + Customer Kitchen Confirmation
+    if ((data.paymentStatus === "PAID" || data.paymentMethod === "Cash on Delivery") && data.status === "CONFIRMED" && !data.kotPrinted) {
       await db.collection("outlets").doc(OUTLET_ID).collection("print_queue").add({
         type: "KOT",
         printMode: "MODE_2_IMAGE_RASTER",
         orderId: docSnap.id,
         orderNumber: data.orderNumber,
         source: data.source,
+        notes: data.notes || "",
         items: data.items || [],
         omitPricing: true,
         status: "QUEUED",
@@ -292,9 +207,48 @@ async function processOrderLifecycleDoc(docSnap) {
       if (jid && waStatus === "ACTIVE") {
         await sendHumanReply(
           jid,
-          `🎉 *Razorpay பேமெண்ட் (₹${data.total}) உறுதி செய்யப்பட்டது!*\nஉங்கள் ஆர்டர் (#${data.orderNumber}) சமையலறைக்கு அனுப்பப்பட்டுவிட்டது. விரைவில் தயாராகிவிடும்!`
+          `🍳 *உங்கள் ஆர்டர் (#${data.orderNumber}) சமையலறைக்கு அனுப்பப்பட்டுவிட்டது!*\n` +
+          `சூடாகத் தயாராகிக் கொண்டிருக்கிறது. தயாரானதும் உடனே தகவல் அனுப்புகிறோம்!`
         );
       }
+    }
+
+    // 4. Food Ready Alert
+    if ((data.status === "READY" || data.status === "ready") && !data.readyNotified && jid && waStatus === "ACTIVE") {
+      const sent = await sendHumanReply(
+        jid,
+        `🍽️ *உங்கள் ஆர்டர் (#${data.orderNumber}) தயாராகிவிட்டது!*\n` +
+        (data.orderType === "DELIVERY"
+          ? `🛵 டெலிவரிக்குப் புறப்படத் தயாராக உள்ளது!`
+          : `🥡 கவுண்டரில் பெற்றுக்கொள்ளலாம். நன்றி!`)
+      );
+      if (sent) await docSnap.ref.update({ readyNotified: true });
+    }
+
+    // 5. Out for Delivery Alert
+    if ((data.status === "OUT_FOR_DELIVERY" || data.status === "out_for_delivery") && !data.outForDeliveryNotified && jid && waStatus === "ACTIVE") {
+      const sent = await sendHumanReply(
+        jid,
+        `🛵 *உங்கள் ஆர்டர் (#${data.orderNumber}) டெலிவரிக்குப் புறப்பட்டுவிட்டது!*\nவிரைவில் உங்கள் முகவரியை வந்தடையும்.`
+      );
+      if (sent) await docSnap.ref.update({ outForDeliveryNotified: true });
+    }
+
+    // 6. Auto Google Review Request (10 mins after Delivered / Completed)
+    if ((data.status === "DELIVERED" || data.status === "COMPLETED") && !data.reviewRequested && jid && waStatus === "ACTIVE") {
+      await docSnap.ref.update({ reviewRequested: true });
+      setTimeout(async () => {
+        try {
+          if (!ctx.googleReviewUrl) return;
+          await sendHumanReply(
+            jid,
+            `🌟 *${ctx.hotelName}-ல் ஆர்டர் செய்தமைக்கு மிக்க நன்றி!*\n\n` +
+            `உணவு சுவையாக இருந்ததா? உங்கள் அன்பான 5-Star Google Review எங்களுக்குப் பெரிய ஊக்கமாக இருக்கும்:\n` +
+            `👉 ${ctx.googleReviewUrl}\n\n` +
+            `🙏 மீண்டும் வருக!`
+          );
+        } catch (_) {}
+      }, REVIEW_DELAY_MS);
     }
   } catch (e) {
     console.error("Order lifecycle doc error:", e.message);
@@ -303,28 +257,78 @@ async function processOrderLifecycleDoc(docSnap) {
   }
 }
 
-async function flushPendingOrderLifecycles() {
+async function generateAndSendOwnerDailyReport(targetJid = OWNER_JID) {
   try {
-    const ordersCol = db.collection("outlets").doc(OUTLET_ID).collection("orders");
-    const [awaitingSnap, paidSnap] = await Promise.all([
-      ordersCol.where("source", "in", ["WHATSAPP", "ONLINE_STORE"]).where("status", "==", "AWAITING_PAYMENT").get(),
-      ordersCol.where("source", "in", ["WHATSAPP", "ONLINE_STORE"]).where("status", "==", "CONFIRMED").get()
-    ]);
-    for (const d of awaitingSnap.docs) {
-      if (!d.data().paymentLinkSent) await processOrderLifecycleDoc(d);
+    const ctx = await getOutletContext();
+    const nowIst = new Date(new Date().toLocaleString("en-US", { timeZone: "Asia/Kolkata" }));
+    const yyyy = nowIst.getFullYear();
+    const mm = String(nowIst.getMonth() + 1).padStart(2, "0");
+    const dd = String(nowIst.getDate()).padStart(2, "0");
+    const todayStr = `${yyyy}-${mm}-${dd}`;
+
+    const cfRes = await fetch(`${CF_WORKER_BASE_URL}/api/orders?outletId=${encodeURIComponent(OUTLET_ID)}&dateKey=${encodeURIComponent(todayStr)}`);
+    const cfJson = cfRes.ok ? await cfRes.json() : { orders: [] };
+    const ordersList = Array.isArray(cfJson.orders) ? cfJson.orders : [];
+
+    let totalSales = 0;
+    let cashSales = 0;
+    let qrOnlineSales = 0;
+    let totalOrders = 0;
+    const itemCounts = new Map();
+
+    for (const o of ordersList) {
+      if (["CANCELLED", "REJECTED", "VOID"].includes(String(o.status || "").toUpperCase())) continue;
+      const amt = Number(o.total || 0);
+      totalSales += amt;
+      totalOrders += 1;
+      const pm = String(o.paymentMethod || "").toLowerCase();
+      if (pm.includes("cash")) cashSales += amt;
+      else qrOnlineSales += amt;
+
+      if (Array.isArray(o.items)) {
+        for (const it of o.items) {
+          const nm = it.name || "Item";
+          itemCounts.set(nm, (itemCounts.get(nm) || 0) + Number(it.quantity || it.qty || 1));
+        }
+      }
     }
-    for (const d of paidSnap.docs) {
-      if (d.data().paymentStatus === "PAID" && !d.data().kotPrinted) await processOrderLifecycleDoc(d);
-    }
+
+    const topItems = [...itemCounts.entries()]
+      .sort((a, b) => b[1] - a[1])
+      .slice(0, 5)
+      .map(([name, qty], idx) => `${idx + 1}. ${name} — *${qty}*`)
+      .join("\n");
+
+    const reportText =
+      `📊 *${ctx.hotelName} — இன்றைய விற்பனை ரிப்போர்ட் (${todayStr})*\n\n` +
+      `💰 *மொத்த விற்பனை:* ₹${totalSales.toLocaleString("en-IN")}\n` +
+      `🧾 *மொத்த ஆர்டர்கள்:* ${totalOrders}\n` +
+      `💵 *Cash:* ₹${cashSales.toLocaleString("en-IN")}\n` +
+      `📱 *QR / Online:* ₹${qrOnlineSales.toLocaleString("en-IN")}\n\n` +
+      (topItems ? `🔥 *அதிகம் விற்பனையானவை (Top 5):*\n${topItems}\n\n` : "") +
+      `✅ _Aysara POS Daily Summary_`;
+
+    await sendHumanReply(targetJid, reportText);
+    return true;
   } catch (e) {
-    console.error("Flush pending orders error:", e.message);
+    console.error("Daily report generation error:", e.message);
+    return false;
   }
 }
 
-async function startWhatsAppBot() {
-  if (!fs.existsSync(authDir)) {
-    fs.mkdirSync(authDir, { recursive: true });
+// Nightly 11:15 PM IST Automatic Owner Sales Summary Scheduler
+setInterval(async () => {
+  if (waStatus !== "ACTIVE") return;
+  const nowIst = new Date(new Date().toLocaleString("en-US", { timeZone: "Asia/Kolkata" }));
+  const dateKey = nowIst.toISOString().slice(0, 10);
+  if (nowIst.getHours() === 23 && nowIst.getMinutes() === 15 && lastNightlyReportDateStr !== dateKey) {
+    lastNightlyReportDateStr = dateKey;
+    await generateAndSendOwnerDailyReport(OWNER_JID);
   }
+}, 30000);
+
+async function startWhatsAppBot() {
+  if (!fs.existsSync(authDir)) fs.mkdirSync(authDir, { recursive: true });
   const { state, saveCreds } = await useMultiFileAuthState(authDir);
   const { version } = await fetchLatestBaileysVersion();
 
@@ -352,10 +356,8 @@ async function startWhatsAppBot() {
     if (connection === "open") {
       waStatus = "ACTIVE";
       latestQrString = null;
-      await logWaDiagnostic("INFO", "Service B WhatsApp Bot ACTIVE 24x7 (Anti-Ban + Self-Chat + @lid Ready)");
-      await syncWaHealth();
+      await logWaDiagnostic("INFO", "Service B WhatsApp Lifecycle + Auto-Review + Nightly Owner Report ACTIVE 24x7");
       await getOutletContext(true).catch(() => {});
-      await flushPendingOrderLifecycles();
     }
     if (connection === "close") {
       const code = lastDisconnect?.error?.output?.statusCode;
@@ -367,7 +369,6 @@ async function startWhatsAppBot() {
   });
 
   sock.ev.on("messages.upsert", async ({ messages, type }) => {
-    // Handle both 'notify' (external customers) and 'append' (owner's primary phone self-chat sync)
     if (type !== "notify" && type !== "append") return;
 
     const myNormalizedJid = sock?.user?.id ? jidNormalizedUser(sock.user.id) : `${WA_BUSINESS_PHONE}@s.whatsapp.net`;
@@ -376,14 +377,12 @@ async function startWhatsAppBot() {
     for (const msg of messages) {
       try {
         if (!msg.message) continue;
-
         const msgId = msg.key.id;
         if (msgId && processedMsgIds.has(msgId)) continue;
         if (msgId) {
           processedMsgIds.add(msgId);
           if (processedMsgIds.size > 800) {
-            const first = processedMsgIds.values().next().value;
-            processedMsgIds.delete(first);
+            processedMsgIds.delete(processedMsgIds.values().next().value);
           }
         }
 
@@ -393,7 +392,6 @@ async function startWhatsAppBot() {
         const normJid = jidNormalizedUser(jid);
         const isSelfChat = normJid === myNormalizedJid || (myNormalizedLid && normJid === myNormalizedLid);
 
-        // If type is 'append', only allow recent (< 45s old) self-chat test messages
         if (type === "append") {
           const tsSec = Number(msg.messageTimestamp || 0);
           const ageSec = tsSec ? Math.floor(Date.now() / 1000) - tsSec : 0;
@@ -406,109 +404,40 @@ async function startWhatsAppBot() {
         const text = (
           msg.message.conversation ||
           msg.message.extendedTextMessage?.text ||
-          msg.message.buttonsResponseMessage?.selectedDisplayText ||
-          msg.message.listResponseMessage?.title ||
           ""
         ).trim();
         if (!text) continue;
 
-        // Prevent self-reply loop on bot's own outgoing templates
         const isBotOwnReply =
           msg.key.fromMe &&
-          (text.startsWith("🙏 *வணக்கம்") ||
-            text.startsWith("🍽️ *") ||
-            text.startsWith("🕒 *") ||
-            text.startsWith("📍 *") ||
-            text.startsWith("🛵 *") ||
-            text.startsWith("✨ *") ||
-            text.startsWith("⏳ *ஆர்டர்") ||
-            text.startsWith("✅ *உங்கள் ஆர்டர்") ||
-            text.startsWith("❌ மன்னிக்கவும்") ||
-            text.startsWith("🎉 *Razorpay"));
+          /^(✅|❌|🍳|🍽️|🛵|🌟|📊|🕒|📍)/.test(text);
         if (isBotOwnReply) continue;
-
         if (msg.key.fromMe && !isSelfChat) continue;
-        if (msg.key.fromMe && !/^(hi+|hello+|hey+|vanakkam|வணக்கம்|start|menu|மெனு|order|show\s*menu|time|address|delivery|\d+\s*[xX*]\s*\d+)$/i.test(text)) {
-          continue;
-        }
 
         const now = Date.now();
         const lastAt = lastReplyAtByUser.get(normJid) || 0;
         if (now - lastAt < MIN_USER_COOLDOWN_MS) continue;
         lastReplyAtByUser.set(normJid, now);
 
-        await logWaDiagnostic("INFO", `Incoming (${type}, fromMe=${Boolean(msg.key.fromMe)}) from ${normJid}: "${text}"`);
+        const senderDigits = replyTarget.replace(/\D/g, "");
+        const isOwner = senderDigits.endsWith("9865226009") || isSelfChat;
+
+        // Owner-only on-demand Daily Report command ("report" / "sales")
+        if (isOwner && /^(report|sales|today|summary|ரிப்போர்ட்|கணக்கு)$/i.test(text)) {
+          await generateAndSendOwnerDailyReport(replyTarget);
+          continue;
+        }
+
+        // Targeted Customer Q&A only for explicit Timings / Location / Delivery queries (no spam on casual chats)
         const ctx = await getOutletContext();
-
-        if (/^(hi+|hello+|hey+|vanakkam|வணக்கம்|start)$/i.test(text)) {
-          await sendHumanReply(replyTarget, formatWelcomeInvitation(ctx), normJid, msg);
+        if (/^(timing|timings|open time|closing time|நேரம்|எத்தனை மணி)$/i.test(text)) {
+          await sendHumanReply(replyTarget, `🕒 *${ctx.hotelName} - கடை நேரம்:*\n${ctx.timings}`, normJid, msg);
           continue;
         }
-
-        if (/^(menu|மெனு|order|show\s*menu)$/i.test(text)) {
-          await sendHumanReply(replyTarget, formatLiveMenuMessage(ctx), normJid, msg);
+        if (/^(address|location|முகவரி|லொகேஷன்)$/i.test(text)) {
+          await sendHumanReply(replyTarget, `📍 *${ctx.hotelName} முகவரி:*\n${ctx.address}`, normJid, msg);
           continue;
         }
-
-        const orderMatches = [...text.matchAll(/(\d+)\s*[xX*]\s*(\d+)/g)];
-        if (orderMatches.length > 0 && ctx.menu.length > 0) {
-          const selectedItems = [];
-          let total = 0;
-          for (const m of orderMatches) {
-            const idx = Number(m[1]) - 1;
-            const qty = Number(m[2]);
-            if (ctx.menu[idx] && qty > 0) {
-              const item = ctx.menu[idx];
-              selectedItems.push({
-                id: item.id,
-                name: item.name,
-                tamilName: item.tamilName || item.name,
-                quantity: qty,
-                price: Number(item.price || 0)
-              });
-              total += Number(item.price || 0) * qty;
-            }
-          }
-
-          if (selectedItems.length > 0) {
-            const phone = replyTarget.split("@")[0];
-            const orderNum = `WA-${String(Math.floor(1000 + Math.random() * 9000))}`;
-            await db.collection("outlets").doc(OUTLET_ID).collection("orders").add({
-              orderNumber: orderNum,
-              source: "WHATSAPP",
-              orderType: "ONLINE",
-              customerPhone: phone,
-              customerWhatsappId: replyTarget,
-              customerName: msg.pushName || `WA ${phone.slice(-4)}`,
-              items: selectedItems,
-              total,
-              subtotal: total,
-              status: "PENDING_RESTAURANT_CONFIRMATION",
-              paymentStatus: "HOLD_AWAITING_CONFIRMATION",
-              kotPrinted: false,
-              createdAt: admin.firestore.FieldValue.serverTimestamp()
-            });
-
-            const summary = selectedItems.map(i => `• ${i.name} x ${i.quantity} = ₹${i.price * i.quantity}`).join("\n");
-            await sendHumanReply(
-              replyTarget,
-              `⏳ *ஆர்டர் பெறப்பட்டது (#${orderNum})!*\n\n${summary}\n*மொத்தம்: ₹${total}*\n\n` +
-              `🔔 *ரெஸ்டாரண்ட் கன்ஃபர்மேஷனுக்காகக் காத்திருக்கவும் (Waiting for Restaurant Confirmation)...*\n` +
-              `ஹோட்டல் உங்கள் ஆர்டரை ஏற்றுக்கொண்டவுடன் *Razorpay Payment Link* அனுப்பப்படும். பேமெண்ட் உறுதி செய்யப்பட்ட பிறகே சமையல் தொடங்கும்.`,
-              normJid,
-              msg
-            );
-            continue;
-          }
-        }
-
-        const kbAnswer = buildSmartKnowledgeReply(text, ctx);
-        if (kbAnswer) {
-          await sendHumanReply(replyTarget, kbAnswer, normJid, msg);
-          continue;
-        }
-
-        await sendHumanReply(replyTarget, formatWelcomeInvitation(ctx), normJid, msg);
       } catch (err) {
         console.error("Message handler error:", err.message);
       }
@@ -517,16 +446,139 @@ async function startWhatsAppBot() {
 }
 
 function watchOnlineAndWhatsappOrderLifecycle() {
-  db.collection("outlets").doc(OUTLET_ID).collection("orders")
-    .where("source", "in", ["WHATSAPP", "ONLINE_STORE"])
-    .onSnapshot(async (snap) => {
-      for (const change of snap.docChanges()) {
-        if (change.type === "added" || change.type === "modified") {
-          await processOrderLifecycleDoc(change.doc);
+  let lastCheckedMs = Date.now() - 10 * 60 * 1000;
+  const pollCfLifecycle = async () => {
+    try {
+      const res = await fetch(`${CF_WORKER_BASE_URL}/api/orders?outletId=${encodeURIComponent(OUTLET_ID)}&sinceMs=${lastCheckedMs}`);
+      if (!res.ok) return;
+      const json = await res.json();
+      const rows = Array.isArray(json.orders) ? json.orders : [];
+      for (const ord of rows) {
+        const src = String(ord.source || ord.orderSource || "").toUpperCase();
+        if (src !== "WHATSAPP" && src !== "ONLINE_STORE") continue;
+        const oid = String(ord.id || ord.orderId || "");
+        if (!oid) continue;
+        const updMs = Number(ord.updatedAtMs || Date.now());
+        if (updMs > lastCheckedMs) lastCheckedMs = updMs;
+        const syntheticSnap = {
+          id: oid,
+          data: () => ord,
+          ref: {
+            update: async (patch) => {
+              await fetch(`${CF_WORKER_BASE_URL}/api/orders?outletId=${encodeURIComponent(OUTLET_ID)}`, {
+                method: "POST",
+                headers: { "Content-Type": "application/json" },
+                body: JSON.stringify({ order: { ...ord, ...patch, id: oid } }),
+              }).catch(() => {});
+            },
+          },
+        };
+        await processOrderLifecycleDoc(syntheticSnap);
+      }
+    } catch (_) {}
+  };
+  void pollCfLifecycle();
+  setInterval(pollCfLifecycle, 15000);
+  console.log("☁️ [CF-D1 LIFECYCLE WATCHER] Polling Cloudflare D1 every 15s (0 Firestore reads)");
+}
+
+
+function watchAdminWhatsappOtpRequests() {
+  const otpRef = rtdb.ref(`outlets/${OUTLET_ID}/live/admin_otp_requests`);
+  otpRef.on("child_added", async (snap) => {
+    try {
+      const reqId = snap.key;
+      const data = snap.val() || {};
+      if (!data.otp || data.status !== "PENDING") return;
+      if (data.createdAt && Date.now() - Number(data.createdAt) > 5 * 60 * 1000) {
+        await otpRef.child(reqId).update({ status: "EXPIRED" });
+        return;
+      }
+
+      const rawPhone = String(data.phone || OWNER_PHONE).replace(/\D/g, "");
+      const targetPhone = rawPhone.length === 10 ? `91${rawPhone}` : (rawPhone || OWNER_PHONE);
+      const deviceLabel = data.deviceName || "POS Terminal";
+
+      if (!sock || waStatus !== "ACTIVE") {
+        await otpRef.child(reqId).update({ status: "BOT_OFFLINE", error: "WhatsApp Bot not active" });
+        return;
+      }
+
+      const candidates = [];
+      const addCandidate = (j) => {
+        if (!j || typeof j !== "string") return;
+        const clean = j.includes("@") ? j.trim() : `${j.replace(/\D/g, "")}@s.whatsapp.net`;
+        if (clean && !clean.endsWith("@g.us") && !candidates.includes(clean)) {
+          candidates.push(clean);
+        }
+      };
+
+      try {
+        const lookup = await sock.onWhatsApp(targetPhone);
+        console.log("🔎 [ADMIN_WA_OTP] onWhatsApp lookup:", JSON.stringify(lookup));
+        if (Array.isArray(lookup) && lookup[0]?.exists) {
+          if (lookup[0]?.lid) addCandidate(lookup[0].lid);
+          if (lookup[0]?.jid) addCandidate(lookup[0].jid);
+        }
+      } catch (e) {
+        console.log("⚠️ [ADMIN_WA_OTP] onWhatsApp lookup err:", e?.message || e);
+      }
+
+      try {
+        if (sock?.signalRepository?.lidMapping?.getLIDForPN) {
+          const lid = await sock.signalRepository.lidMapping.getLIDForPN(`${targetPhone}@s.whatsapp.net`);
+          if (lid) addCandidate(lid);
+        }
+      } catch (_) {}
+
+      addCandidate(`${targetPhone}@s.whatsapp.net`);
+
+      const msgText =
+        `🔐 *Aysara POS — Admin Login OTP*\n\n` +
+        `உங்கள் 6-இலக்க OTP: *${data.otp}*\n` +
+        `📱 சாதனம்: *${deviceLabel}*\n` +
+        `⏳ செல்லுபடியாகும் நேரம்: *5 நிமிடங்கள்*\n\n` +
+        `_நீங்கள் இந்த உள்நுழைவைக் கோரவில்லை என்றால் இதைத் தவிர்க்கவும்._`;
+
+      let sentObj = null;
+      let usedJid = null;
+      const attemptErrors = [];
+
+      for (const targetJid of candidates) {
+        try {
+          sentObj = await sock.sendMessage(targetJid, { text: msgText, linkPreview: false });
+          usedJid = targetJid;
+          break;
+        } catch (e) {
+          const detail = e?.output?.payload?.error || e?.data?.attrs?.code || e?.message || String(e);
+          console.error(`⚠️ [ADMIN_WA_OTP] Attempt failed for ${targetJid}:`, detail);
+          attemptErrors.push(`${targetJid}: ${detail}`);
         }
       }
-    }, err => console.error("Lifecycle watcher error:", err.message));
+
+      if (!sentObj) {
+        throw new Error(attemptErrors.join(" | ") || "Failed to send OTP across candidate JIDs");
+      }
+
+      if (sentObj?.key?.id) processedMsgIds.add(sentObj.key.id);
+      await otpRef.child(reqId).update({
+        status: "SENT",
+        sentTo: targetPhone,
+        resolvedJid: usedJid,
+        sentAt: Date.now()
+      });
+      console.log(`✅ [ADMIN_WA_OTP] Sent OTP to ${targetPhone} (${usedJid}) for ${deviceLabel} (${reqId})`);
+    } catch (err) {
+      const errMsg = String(err?.message || err);
+      console.error("❌ [ADMIN_WA_OTP] Dispatch error:", errMsg);
+      try {
+        await otpRef.child(snap.key).update({ status: "FAILED", error: errMsg });
+      } catch (_) {}
+    }
+  });
+  console.log(`🔐 [ADMIN_WA_OTP_WATCHER] Listening on RTDB outlets/${OUTLET_ID}/live/admin_otp_requests`);
 }
 
 startWhatsAppBot();
 watchOnlineAndWhatsappOrderLifecycle();
+watchAdminWhatsappOtpRequests();
