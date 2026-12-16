@@ -13,6 +13,8 @@ let latestQrString = null;
 const WA_BUSINESS_PHONE = "919025047472";
 const OWNER_PHONE = "919865226009";
 const OWNER_JID = `${OWNER_PHONE}@s.whatsapp.net`;
+const SECONDARY_OWNER_PHONE = "919944630104";
+const SECONDARY_OWNER_JID = `${SECONDARY_OWNER_PHONE}@s.whatsapp.net`;
 const STOREFRONT_SHOP_URL = ["https://", "fathimahotel", ".web.app", "/shop"].join("");
 const kbFile = JSON.parse(fs.readFileSync(path.join(__dirname, "../knowledgeBase.json"), "utf8"));
 const DEFAULT_REVIEW_URL = kbFile.mapUrl || "";
@@ -257,6 +259,51 @@ async function processOrderLifecycleDoc(docSnap) {
   }
 }
 
+
+const OWNER_EMAIL_REPORT_TO = process.env.OWNER_REPORT_EMAIL || "fathimahotelonline@gmail.com";
+
+async function sendNightlyEmailReport(subject, textBody, jsonPayload) {
+  const smtpHost = (process.env.SMTP_HOST || "").trim();
+  const smtpUser = (process.env.SMTP_USER || "").trim();
+  const smtpPass = (process.env.SMTP_PASS || "").trim();
+  const smtpPort = Number(process.env.SMTP_PORT || 587);
+  const smtpSecure = String(process.env.SMTP_SECURE || "false").toLowerCase() === "true";
+  const fromAddress = (process.env.SMTP_FROM || smtpUser || "noreply@aysarapos.local").trim();
+
+  if (!smtpHost || !smtpUser || !smtpPass) {
+    console.log("ℹ️ [NIGHTLY_EOD_EMAIL] SMTP env not configured yet; saved EOD payload to RTDB.");
+    return { sent: false, reason: "smtp_not_configured" };
+  }
+
+  try {
+    const nodemailer = require("nodemailer");
+    const transporter = nodemailer.createTransport({
+      host: smtpHost,
+      port: smtpPort,
+      secure: smtpSecure,
+      auth: { user: smtpUser, pass: smtpPass }
+    });
+    await transporter.sendMail({
+      from: fromAddress,
+      to: OWNER_EMAIL_REPORT_TO,
+      subject,
+      text: textBody,
+      attachments: [
+        {
+          filename: `eod-report-${jsonPayload.dateKey || "daily"}.json`,
+          content: JSON.stringify(jsonPayload, null, 2),
+          contentType: "application/json"
+        }
+      ]
+    });
+    console.log("✅ [NIGHTLY_EOD_EMAIL] Sent EOD report to", OWNER_EMAIL_REPORT_TO);
+    return { sent: true };
+  } catch (err) {
+    console.error("❌ [NIGHTLY_EOD_EMAIL] Failed:", err?.message || err);
+    return { sent: false, reason: String(err?.message || err) };
+  }
+}
+
 async function generateAndSendOwnerDailyReport(targetJid = OWNER_JID) {
   try {
     const ctx = await getOutletContext();
@@ -299,16 +346,60 @@ async function generateAndSendOwnerDailyReport(targetJid = OWNER_JID) {
       .map(([name, qty], idx) => `${idx + 1}. ${name} — *${qty}*`)
       .join("\n");
 
+    let voidedCount = 0;
+    let voidedTotal = 0;
+    const voidedSummaryLines = [];
+    for (const o of ordersList) {
+      const stUpper = String(o.status || "").toUpperCase();
+      if (["CANCELLED", "REJECTED", "VOID", "VOIDED"].includes(stUpper)) {
+        voidedCount += 1;
+        const vAmt = Number(o.total || 0);
+        voidedTotal += vAmt;
+        const rsn = o.voidReason || o.rejectionReason || "Customer Cancelled";
+        voidedSummaryLines.push(`• #${o.orderNumber || o.id} (₹${vAmt}) — ${rsn}`);
+      }
+    }
+
+    const downloadUrl = STOREFRONT_SHOP_URL.replace(/\/shop$/, "/pos?tab=reports");
     const reportText =
-      `📊 *${ctx.hotelName} — இன்றைய விற்பனை ரிப்போர்ட் (${todayStr})*\n\n` +
+      `📊 *${ctx.hotelName} — இன்றைய விற்பனை & ஆடிட் ரிப்போர்ட் (${todayStr})*\n\n` +
       `💰 *மொத்த விற்பனை:* ₹${totalSales.toLocaleString("en-IN")}\n` +
       `🧾 *மொத்த ஆர்டர்கள்:* ${totalOrders}\n` +
       `💵 *Cash:* ₹${cashSales.toLocaleString("en-IN")}\n` +
-      `📱 *QR / Online:* ₹${qrOnlineSales.toLocaleString("en-IN")}\n\n` +
+      `📱 *QR / Online:* ₹${qrOnlineSales.toLocaleString("en-IN")}\n` +
+      `🚫 *Voided / Cancelled:* ${voidedCount} (₹${voidedTotal.toLocaleString("en-IN")})\n` +
+      (voidedSummaryLines.length > 0 ? voidedSummaryLines.slice(0, 5).join("\n") + "\n" : "") +
+      `\n` +
       (topItems ? `🔥 *அதிகம் விற்பனையானவை (Top 5):*\n${topItems}\n\n` : "") +
+      `📥 *Download / View Full Report:* ${downloadUrl}\n` +
       `✅ _Aysara POS Daily Summary_`;
 
+    const eodPayload = {
+      outletId: OUTLET_ID,
+      hotelName: ctx.hotelName,
+      dateKey: todayStr,
+      generatedAtIst: nowIst.toISOString(),
+      totalSales: Number(totalSales.toFixed(2)),
+      totalOrders,
+      cashSales: Number(cashSales.toFixed(2)),
+      qrOnlineSales: Number(qrOnlineSales.toFixed(2)),
+      voidedCount,
+      voidedTotal: Number(voidedTotal.toFixed(2)),
+      voidedBills: voidedSummaryLines,
+      topItems: [...itemCounts.entries()].sort((a, b) => b[1] - a[1]).slice(0, 10),
+      downloadUrl
+    };
+
+    try {
+      await rtdb.ref(`outlets/${OUTLET_ID}/live/eod_reports/${todayStr}`).set(eodPayload);
+    } catch (_) {}
+
     await sendHumanReply(targetJid, reportText);
+    await sendNightlyEmailReport(
+      `${ctx.hotelName} Daily Sales & Audit Report (${todayStr}) — ₹${totalSales.toLocaleString("en-IN")}`,
+      reportText.replace(/\*/g, ""),
+      eodPayload
+    );
     return true;
   } catch (e) {
     console.error("Daily report generation error:", e.message);
@@ -321,9 +412,10 @@ setInterval(async () => {
   if (waStatus !== "ACTIVE") return;
   const nowIst = new Date(new Date().toLocaleString("en-US", { timeZone: "Asia/Kolkata" }));
   const dateKey = nowIst.toISOString().slice(0, 10);
-  if (nowIst.getHours() === 23 && nowIst.getMinutes() === 15 && lastNightlyReportDateStr !== dateKey) {
+  if (nowIst.getHours() === 23 && nowIst.getMinutes() === 45 && lastNightlyReportDateStr !== dateKey) {
     lastNightlyReportDateStr = dateKey;
     await generateAndSendOwnerDailyReport(OWNER_JID);
+    await generateAndSendOwnerDailyReport(SECONDARY_OWNER_JID);
   }
 }, 30000);
 
