@@ -177,7 +177,7 @@ async function resolveLidToPnJid(lidJid) {
   return null;
 }
 
-async function sendHumanReply(jid, text, fallbackJid = null, rawMsg = null) {
+async function sendHumanReply(jid, text, fallbackJid = null, rawMsg = null, opts = {}) {
   if (!sock) return false;
   const targets = [];
   if (jid) targets.push(jidNormalizedUser(jid));
@@ -200,7 +200,7 @@ async function sendHumanReply(jid, text, fallbackJid = null, rawMsg = null) {
       await sleep(getHumanJitterMs(300, 650));
       await sock.sendPresenceUpdate("paused", target).catch(() => {});
 
-      const sentObj = await sock.sendMessage(target, { text, linkPreview: false });
+      const sentObj = await sock.sendMessage(target, { text, ...(opts.enablePreview ? {} : { linkPreview: false }) });
       if (sentObj?.key?.id) processedMsgIds.add(sentObj.key.id);
       await logWaDiagnostic("SUCCESS", `Sent automated update to ${target}`);
       return true;
@@ -713,8 +713,24 @@ async function startWhatsAppBot() {
 
         const ctx = await getOutletContext();
 
-        // 2. Greeting / Menu trigger -> Live D1 Menu
-        if (/^(hi|hello|hey|menu|vanakkam|வணக்கம்|மெனு|order|start)$/i.test(text)) {
+        // 2. Greeting -> Instant Visual Tap Menu Card (Way 1: Zero-typing Mobile/In-App Browser)
+        if (/^(hi|hello|hey|vanakkam|வணக்கம்|order|start)$/i.test(text)) {
+          const clean10 = senderDigits.slice(-10);
+          const shopLink = clean10.length === 10
+            ? `${STOREFRONT_SHOP_URL}?wa=1&phone=${clean10}`
+            : `${STOREFRONT_SHOP_URL}?wa=1`;
+          const welcomeText =
+            `🙏 *வணக்கம்! ${ctx.hotelName}-க்கு நல்வரவு*\n\n` +
+            `🍽️ அனைத்து உணவுகளையும் படங்களுடன் பார்த்து, அளவைத் தட்டி (+ / -) உடனே ஆர்டர் & பேமெண்ட் செய்ய கீழே உள்ள லிங்கைத் தட்டவும்:\n` +
+            `👉 ${shopLink}\n\n` +
+            `✅ _எண் எதுவும் டைப் செய்ய வேண்டாம் — ஆர்டர் போட்டவுடன் இந்த சாட்டிற்கே உறுதிப்படுத்தல் & நிலை வரும்._\n` +
+            `🕒 கடை நேரம்: *நேரம்* | 📍 முகவரி: *முகவரி* | 📋 எழுத்து மெனு: *Menu*`;
+          await sendHumanReply(replyTarget, welcomeText, normJid, msg, { enablePreview: true });
+          continue;
+        }
+
+        // 2b. Explicit text Menu trigger -> Live D1 Menu fallback
+        if (/^(menu|மெனு)$/i.test(text)) {
           userCartState.set(normJid, {
             step: "SELECTING",
             items: ctx.menu.slice(0, 35),
