@@ -3,7 +3,8 @@ const pino = require("pino");
 const qrcode = require("qrcode-terminal");
 const fs = require("fs");
 const path = require("path");
-const { db, rtdb, admin, OUTLET_ID } = require("./firebase");
+const { rtdb, OUTLET_ID } = require("./firebase");
+
 const CF_WORKER_BASE_URL = process.env.CF_WORKER_BASE_URL || ["https://", "aysara-pos-api.", "aysarapos", ".workers.dev"].join("");
 
 let sock = null;
@@ -18,6 +19,7 @@ const SECONDARY_OWNER_JID = `${SECONDARY_OWNER_PHONE}@s.whatsapp.net`;
 const STOREFRONT_SHOP_URL = ["https://", "fathimahotel", ".web.app", "/shop"].join("");
 const kbFile = JSON.parse(fs.readFileSync(path.join(__dirname, "../knowledgeBase.json"), "utf8"));
 const DEFAULT_REVIEW_URL = kbFile.mapUrl || "";
+const OWNER_EMAIL_REPORT_TO = process.env.OWNER_REPORT_EMAIL || "fathimahotelonline@gmail.com";
 
 const primarySessionDir = path.join(__dirname, "../sessions/whatsapp-auth");
 const legacySessionDir = path.join(__dirname, "../baileys_auth_info");
@@ -27,21 +29,71 @@ const authDir = fs.existsSync(primarySessionDir)
 
 let cachedCtx = null;
 let cachedCtxAt = 0;
-const CTX_CACHE_TTL_MS = 60000;
+const CTX_CACHE_TTL_MS = 5 * 60 * 1000;
 
 const processedMsgIds = new Set();
 const lastReplyAtByUser = new Map();
+const userCartState = new Map();
 const MIN_USER_COOLDOWN_MS = 1000;
+const CART_STATE_TTL_MS = 20 * 60 * 1000;
 
 const REVIEW_DELAY_MS = 10 * 60 * 1000;
 let lastNightlyReportDateStr = "";
+
+// Dynamic EOD settings synced live from POS Settings via RTDB (default 23:30 IST)
+let eodConfig = {
+  enabled: true,
+  time: "23:30",
+  hour: 23,
+  minute: 30,
+  phones: [OWNER_PHONE, SECONDARY_OWNER_PHONE],
+  email: OWNER_EMAIL_REPORT_TO
+};
 
 function sleep(ms) {
   return new Promise(resolve => setTimeout(resolve, ms));
 }
 
-function getHumanJitterMs(min = 400, max = 800) {
+function getHumanJitterMs(min = 350, max = 700) {
   return Math.floor(min + Math.random() * (max - min));
+}
+
+function getIstNow() {
+  return new Date(new Date().toLocaleString("en-US", { timeZone: "Asia/Kolkata" }));
+}
+
+function getIstDateKey(d = getIstNow()) {
+  const yyyy = d.getFullYear();
+  const mm = String(d.getMonth() + 1).padStart(2, "0");
+  const dd = String(d.getDate()).padStart(2, "0");
+  return `${yyyy}-${mm}-${dd}`;
+}
+
+function parseEodTime(rawTime, fallbackHour = 23, fallbackMinute = 30) {
+  if (typeof rawTime === "string" && /^\d{1,2}:\d{2}$/.test(rawTime.trim())) {
+    const [hStr, mStr] = rawTime.trim().split(":");
+    const h = Number(hStr);
+    const m = Number(mStr);
+    if (Number.isInteger(h) && h >= 0 && h <= 23 && Number.isInteger(m) && m >= 0 && m <= 59) {
+      return {
+        hour: h,
+        minute: m,
+        time: `${String(h).padStart(2, "0")}:${String(m).padStart(2, "0")}`
+      };
+    }
+  }
+  return {
+    hour: fallbackHour,
+    minute: fallbackMinute,
+    time: `${String(fallbackHour).padStart(2, "0")}:${String(fallbackMinute).padStart(2, "0")}`
+  };
+}
+
+function normalizePhoneToJid(rawPhone) {
+  const digits = String(rawPhone || "").replace(/\D/g, "");
+  if (!digits) return null;
+  const full = digits.length === 10 ? `91${digits}` : digits;
+  return `${full}@s.whatsapp.net`;
 }
 
 async function syncWaHealth(extra = {}) {
@@ -51,20 +103,12 @@ async function syncWaHealth(extra = {}) {
       whatsappBot: waStatus,
       whatsappBotStatus: waStatus,
       "services/whatsappBot": waStatus,
+      whatsappQr: latestQrString || null,
+      eodScheduledTime: eodConfig.time,
       lastSeenMs: nowMs,
       updatedAt: new Date(nowMs).toISOString(),
       ...extra
     });
-  } catch (_) {}
-  try {
-    await db.collection("outlets").doc(OUTLET_ID).collection("settings").doc("cloud_bridge_health").set({
-      whatsappBot: waStatus,
-      whatsappBotStatus: waStatus,
-      "services.whatsappBot": waStatus,
-      whatsappQr: latestQrString,
-      updatedAt: admin.firestore.FieldValue.serverTimestamp(),
-      ...extra
-    }, { merge: true });
   } catch (_) {}
 }
 
@@ -74,24 +118,35 @@ async function logWaDiagnostic(level, message) {
   await syncWaHealth({ lastWhatsappActivity: `[${time}] ${message}` });
 }
 
+// 100% Cloudflare D1 + local knowledgeBase.json (ZERO Firestore reads)
 async function getOutletContext(forceRefresh = false) {
   if (!forceRefresh && cachedCtx && Date.now() - cachedCtxAt < CTX_CACHE_TTL_MS) {
     return cachedCtx;
   }
-  const [outletDoc, kbDoc, menuSnap] = await Promise.all([
-    db.collection("outlets").doc(OUTLET_ID).get(),
-    db.collection("outlets").doc(OUTLET_ID).collection("settings").doc("whatsapp_knowledge_base").get(),
-    db.collection("outlets").doc(OUTLET_ID).collection("menuItems").get()
-  ]);
-  const outlet = outletDoc.exists ? outletDoc.data() : {};
-  const kb = kbDoc.exists ? kbDoc.data() : {};
-  const menu = menuSnap.docs
-    .map(d => ({ id: d.id, ...d.data() }))
-    .filter(m => m.inStock !== false && m.available !== false)
-    .sort((a, b) => (a.category || "").localeCompare(b.category || "") || (a.name || "").localeCompare(b.name || ""));
+  let outlet = {};
+  let kb = {};
+  let menu = [];
+  try {
+    const todayStr = getIstDateKey();
+    const res = await fetch(
+      `${CF_WORKER_BASE_URL}/api/bootstrap?outletId=${encodeURIComponent(OUTLET_ID)}&dateKey=${encodeURIComponent(todayStr)}`,
+      { headers: { "X-Outlet-Id": OUTLET_ID } }
+    );
+    if (res.ok) {
+      const data = await res.json();
+      outlet = (data && data.outlet && typeof data.outlet === "object") ? data.outlet : {};
+      kb = (data && data.settings && data.settings.whatsapp_knowledge_base) || {};
+      const rawItems = Array.isArray(data?.menuItems) ? data.menuItems : [];
+      menu = rawItems
+        .filter(m => m && m.inStock !== false && m.available !== false && m.isAvailable !== false)
+        .sort((a, b) => (a.category || "").localeCompare(b.category || "") || (a.name || "").localeCompare(b.name || ""));
+    }
+  } catch (err) {
+    console.error("⚠️ [D1_CONTEXT] Bootstrap fetch error:", err?.message || err);
+  }
 
   cachedCtx = {
-    hotelName: outlet.name || "Fathima Hotel",
+    hotelName: outlet.name || kbFile.hotelName || "Fathima Hotel",
     address: kb.address || outlet.address || kbFile.address,
     timings: kb.timings || kbFile.timings,
     deliveryInfo: kb.deliveryInfo || kbFile.deliveryInfo,
@@ -142,7 +197,7 @@ async function sendHumanReply(jid, text, fallbackJid = null, rawMsg = null) {
         await sock.readMessages([rawMsg.key]).catch(() => {});
       }
       await sock.sendPresenceUpdate("composing", target).catch(() => {});
-      await sleep(getHumanJitterMs(350, 750));
+      await sleep(getHumanJitterMs(300, 650));
       await sock.sendPresenceUpdate("paused", target).catch(() => {});
 
       const sentObj = await sock.sendMessage(target, { text, linkPreview: false });
@@ -156,6 +211,31 @@ async function sendHumanReply(jid, text, fallbackJid = null, rawMsg = null) {
   return false;
 }
 
+function formatLiveMenuMessage(ctx) {
+  if (!ctx.menu || ctx.menu.length === 0) {
+    return (
+      `🙏 *வணக்கம்! ${ctx.hotelName}-க்கு நல்வரவு*\n\n` +
+      `🌐 இன்றைய நேரடி மெனுவைப் பார்த்து ஆர்டர் செய்ய:\n👉 ${STOREFRONT_SHOP_URL}\n\n` +
+      `📞 நேரடித் தொடர்புக்கு: *${OWNER_PHONE.slice(-10)}*`
+    );
+  }
+  const visibleItems = ctx.menu.slice(0, 35);
+  const lines = visibleItems.map((item, idx) => {
+    const label = item.tamilName && item.tamilName !== item.name
+      ? `${item.name} (${item.tamilName})`
+      : (item.tamilName || item.name);
+    return `*${idx + 1}.* ${label} — *₹${Number(item.price || 0)}*`;
+  });
+  return (
+    `🙏 *வணக்கம்! ${ctx.hotelName} — இன்றைய நேரடி மெனு*\n\n` +
+    `${lines.join("\n")}\n\n` +
+    `🛒 *ஆர்டர் செய்ய:* எண் x அளவு என அனுப்பவும்\n` +
+    `_(உதாரணம்: *1x2, 3x1*)_\n\n` +
+    `🌐 ஆன்லைனில் ஆர்டர் செய்ய: ${STOREFRONT_SHOP_URL}\n` +
+    `🕒 கடை நேரம் அறிய *நேரம்* | 📍 முகவரி அறிய *முகவரி*`
+  );
+}
+
 const processingOrderDocs = new Set();
 
 async function processOrderLifecycleDoc(docSnap) {
@@ -165,7 +245,7 @@ async function processOrderLifecycleDoc(docSnap) {
 
   try {
     const data = docSnap.data();
-    const jid = data.customerWhatsappId || (data.customerPhone ? `${data.customerPhone.replace(/\D/g, "")}@s.whatsapp.net` : null);
+    const jid = data.customerWhatsappId || (data.customerPhone ? normalizePhoneToJid(data.customerPhone) : null);
     const ctx = await getOutletContext();
 
     // 1. Order Accepted -> Payment Link Alert
@@ -185,25 +265,32 @@ async function processOrderLifecycleDoc(docSnap) {
     if (data.status === "REJECTED" && !data.rejectionNotified && jid && waStatus === "ACTIVE") {
       const sent = await sendHumanReply(
         jid,
-        `❌ மன்னிக்கவும்! உங்கள் ஆர்டர் (#${data.orderNumber}) தற்போது ஏற்றுக்கொள்ள முடியவில்லை.\n📞 விவரங்களுக்கு: *${OWNER_PHONE}*`
+        `❌ மன்னிக்கவும்! உங்கள் ஆர்டர் (#${data.orderNumber}) தற்போது ஏற்றுக்கொள்ள முடியவில்லை.\n📞 விவரங்களுக்கு: *${OWNER_PHONE.slice(-10)}*`
       );
       if (sent) await docSnap.ref.update({ rejectionNotified: true });
     }
 
-    // 3. Payment Confirmed -> Kitchen KOT + Customer Kitchen Confirmation
+    // 3. Payment Confirmed -> Kitchen KOT via Cloudflare D1 (0 Firestore writes) + Customer Kitchen Confirmation
     if ((data.paymentStatus === "PAID" || data.paymentMethod === "Cash on Delivery") && data.status === "CONFIRMED" && !data.kotPrinted) {
-      await db.collection("outlets").doc(OUTLET_ID).collection("print_queue").add({
-        type: "KOT",
-        printMode: "MODE_2_IMAGE_RASTER",
-        orderId: docSnap.id,
-        orderNumber: data.orderNumber,
-        source: data.source,
-        notes: data.notes || "",
-        items: data.items || [],
-        omitPricing: true,
-        status: "QUEUED",
-        createdAt: admin.firestore.FieldValue.serverTimestamp()
-      });
+      await fetch(`${CF_WORKER_BASE_URL}/api/print-jobs?outletId=${encodeURIComponent(OUTLET_ID)}`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json", "X-Outlet-Id": OUTLET_ID },
+        body: JSON.stringify({
+          job: {
+            id: `kot_${docSnap.id}_${Date.now()}`,
+            type: "KOT",
+            printMode: "MODE_2_IMAGE_RASTER",
+            orderId: docSnap.id,
+            orderNumber: data.orderNumber,
+            source: data.source || "WHATSAPP",
+            notes: data.notes || "",
+            items: data.items || [],
+            omitPricing: true,
+            status: "pending",
+            createdAtMs: Date.now()
+          }
+        })
+      }).catch(() => {});
       await docSnap.ref.update({ kotPrinted: true });
 
       if (jid && waStatus === "ACTIVE") {
@@ -220,7 +307,7 @@ async function processOrderLifecycleDoc(docSnap) {
       const sent = await sendHumanReply(
         jid,
         `🍽️ *உங்கள் ஆர்டர் (#${data.orderNumber}) தயாராகிவிட்டது!*\n` +
-        (data.orderType === "DELIVERY"
+        (String(data.orderType || "").toUpperCase() === "DELIVERY"
           ? `🛵 டெலிவரிக்குப் புறப்படத் தயாராக உள்ளது!`
           : `🥡 கவுண்டரில் பெற்றுக்கொள்ளலாம். நன்றி!`)
       );
@@ -259,10 +346,33 @@ async function processOrderLifecycleDoc(docSnap) {
   }
 }
 
+async function sendNightlyEmailReport(subject, textBody, jsonPayload, overrideEmail = null) {
+  const toEmail = (overrideEmail || eodConfig.email || OWNER_EMAIL_REPORT_TO).trim();
+  const webhookUrl = (process.env.CLOUDFLARE_MAIL_WEBHOOK_URL || "").trim();
 
-const OWNER_EMAIL_REPORT_TO = process.env.OWNER_REPORT_EMAIL || "fathimahotelonline@gmail.com";
+  if (webhookUrl) {
+    try {
+      const res = await fetch(webhookUrl, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          to: toEmail,
+          subject,
+          text: textBody,
+          report: jsonPayload
+        })
+      });
+      if (res.ok) {
+        console.log("✅ [NIGHTLY_EOD_MAIL] Sent via Cloudflare Worker to", toEmail);
+        return { sent: true, channel: "cloudflare_worker" };
+      }
+      const errTxt = await res.text().catch(() => "");
+      console.error("❌ [NIGHTLY_EOD_MAIL] Worker HTTP error:", res.status, errTxt.slice(0, 200));
+    } catch (err) {
+      console.error("❌ [NIGHTLY_EOD_MAIL] Worker error:", err?.message || err);
+    }
+  }
 
-async function sendNightlyEmailReport(subject, textBody, jsonPayload) {
   const smtpHost = (process.env.SMTP_HOST || "").trim();
   const smtpUser = (process.env.SMTP_USER || "").trim();
   const smtpPass = (process.env.SMTP_PASS || "").trim();
@@ -271,8 +381,8 @@ async function sendNightlyEmailReport(subject, textBody, jsonPayload) {
   const fromAddress = (process.env.SMTP_FROM || smtpUser || "noreply@aysarapos.local").trim();
 
   if (!smtpHost || !smtpUser || !smtpPass) {
-    console.log("ℹ️ [NIGHTLY_EOD_EMAIL] SMTP env not configured yet; saved EOD payload to RTDB.");
-    return { sent: false, reason: "smtp_not_configured" };
+    console.log("ℹ️ [NIGHTLY_EOD_EMAIL] Mail webhook/SMTP not configured; EOD payload saved to RTDB.");
+    return { sent: false, reason: "mail_not_configured" };
   }
 
   try {
@@ -285,7 +395,7 @@ async function sendNightlyEmailReport(subject, textBody, jsonPayload) {
     });
     await transporter.sendMail({
       from: fromAddress,
-      to: OWNER_EMAIL_REPORT_TO,
+      to: toEmail,
       subject,
       text: textBody,
       attachments: [
@@ -296,24 +406,25 @@ async function sendNightlyEmailReport(subject, textBody, jsonPayload) {
         }
       ]
     });
-    console.log("✅ [NIGHTLY_EOD_EMAIL] Sent EOD report to", OWNER_EMAIL_REPORT_TO);
-    return { sent: true };
+    console.log("✅ [NIGHTLY_EOD_EMAIL] Sent EOD report via SMTP to", toEmail);
+    return { sent: true, channel: "smtp" };
   } catch (err) {
     console.error("❌ [NIGHTLY_EOD_EMAIL] Failed:", err?.message || err);
     return { sent: false, reason: String(err?.message || err) };
   }
 }
 
-async function generateAndSendOwnerDailyReport(targetJid = OWNER_JID) {
+async function generateAndSendOwnerDailyReport(targetJids = [OWNER_JID, SECONDARY_OWNER_JID], options = {}) {
   try {
+    const jids = Array.isArray(targetJids) ? targetJids.filter(Boolean) : [targetJids].filter(Boolean);
     const ctx = await getOutletContext();
-    const nowIst = new Date(new Date().toLocaleString("en-US", { timeZone: "Asia/Kolkata" }));
-    const yyyy = nowIst.getFullYear();
-    const mm = String(nowIst.getMonth() + 1).padStart(2, "0");
-    const dd = String(nowIst.getDate()).padStart(2, "0");
-    const todayStr = `${yyyy}-${mm}-${dd}`;
+    const nowIst = getIstNow();
+    const todayStr = getIstDateKey(nowIst);
 
-    const cfRes = await fetch(`${CF_WORKER_BASE_URL}/api/orders?outletId=${encodeURIComponent(OUTLET_ID)}&dateKey=${encodeURIComponent(todayStr)}`);
+    const cfRes = await fetch(
+      `${CF_WORKER_BASE_URL}/api/orders?outletId=${encodeURIComponent(OUTLET_ID)}&dateKey=${encodeURIComponent(todayStr)}`,
+      { headers: { "X-Outlet-Id": OUTLET_ID } }
+    );
     const cfJson = cfRes.ok ? await cfRes.json() : { orders: [] };
     const ordersList = Array.isArray(cfJson.orders) ? cfJson.orders : [];
 
@@ -324,7 +435,9 @@ async function generateAndSendOwnerDailyReport(targetJid = OWNER_JID) {
     const itemCounts = new Map();
 
     for (const o of ordersList) {
-      if (["CANCELLED", "REJECTED", "VOID"].includes(String(o.status || "").toUpperCase())) continue;
+      if (o.isTestOrder) continue;
+      if (typeof o.pendingDeleteUntil === "number" && o.pendingDeleteUntil > 0) continue;
+      if (["CANCELLED", "REJECTED", "VOID", "VOIDED"].includes(String(o.status || "").toUpperCase())) continue;
       const amt = Number(o.total || 0);
       totalSales += amt;
       totalOrders += 1;
@@ -350,6 +463,7 @@ async function generateAndSendOwnerDailyReport(targetJid = OWNER_JID) {
     let voidedTotal = 0;
     const voidedSummaryLines = [];
     for (const o of ordersList) {
+      if (o.isTestOrder) continue;
       const stUpper = String(o.status || "").toUpperCase();
       if (["CANCELLED", "REJECTED", "VOID", "VOIDED"].includes(stUpper)) {
         voidedCount += 1;
@@ -361,8 +475,9 @@ async function generateAndSendOwnerDailyReport(targetJid = OWNER_JID) {
     }
 
     const downloadUrl = STOREFRONT_SHOP_URL.replace(/\/shop$/, "/pos?tab=reports");
+    const testPrefix = options.isTest ? "🧪 *[TEST EOD REPORT]*\n" : "";
     const reportText =
-      `📊 *${ctx.hotelName} — இன்றைய விற்பனை & ஆடிட் ரிப்போர்ட் (${todayStr})*\n\n` +
+      `${testPrefix}📊 *${ctx.hotelName} — இன்றைய விற்பனை & ஆடிட் ரிப்போர்ட் (${todayStr})*\n\n` +
       `💰 *மொத்த விற்பனை:* ₹${totalSales.toLocaleString("en-IN")}\n` +
       `🧾 *மொத்த ஆர்டர்கள்:* ${totalOrders}\n` +
       `💵 *Cash:* ₹${cashSales.toLocaleString("en-IN")}\n` +
@@ -371,13 +486,16 @@ async function generateAndSendOwnerDailyReport(targetJid = OWNER_JID) {
       (voidedSummaryLines.length > 0 ? voidedSummaryLines.slice(0, 5).join("\n") + "\n" : "") +
       `\n` +
       (topItems ? `🔥 *அதிகம் விற்பனையானவை (Top 5):*\n${topItems}\n\n` : "") +
+      `🕒 *திட்டமிட்ட நேரம்:* ${eodConfig.time} IST\n` +
       `📥 *Download / View Full Report:* ${downloadUrl}\n` +
-      `✅ _Aysara POS Daily Summary_`;
+      `✅ _Aysara POS Daily Summary (Cloudflare D1)_`;
 
     const eodPayload = {
       outletId: OUTLET_ID,
       hotelName: ctx.hotelName,
       dateKey: todayStr,
+      isTest: Boolean(options.isTest),
+      scheduledTimeIst: eodConfig.time,
       generatedAtIst: nowIst.toISOString(),
       totalSales: Number(totalSales.toFixed(2)),
       totalOrders,
@@ -394,28 +512,101 @@ async function generateAndSendOwnerDailyReport(targetJid = OWNER_JID) {
       await rtdb.ref(`outlets/${OUTLET_ID}/live/eod_reports/${todayStr}`).set(eodPayload);
     } catch (_) {}
 
-    await sendHumanReply(targetJid, reportText);
-    await sendNightlyEmailReport(
-      `${ctx.hotelName} Daily Sales & Audit Report (${todayStr}) — ₹${totalSales.toLocaleString("en-IN")}`,
-      reportText.replace(/\*/g, ""),
-      eodPayload
-    );
-    return true;
+    const sentJids = [];
+    for (const targetJid of jids) {
+      const ok = await sendHumanReply(targetJid, reportText);
+      if (ok) sentJids.push(targetJid);
+    }
+
+    const emailResult = options.skipEmail
+      ? { sent: false, reason: "skipped" }
+      : await sendNightlyEmailReport(
+          `${options.isTest ? "[TEST] " : ""}${ctx.hotelName} Daily Sales & Audit Report (${todayStr}) — ₹${totalSales.toLocaleString("en-IN")}`,
+          reportText.replace(/\*/g, ""),
+          eodPayload
+        );
+
+    return { ok: sentJids.length > 0, sentJids, emailResult, eodPayload };
   } catch (e) {
     console.error("Daily report generation error:", e.message);
-    return false;
+    return { ok: false, error: e.message };
   }
 }
 
-// Nightly 11:15 PM IST Automatic Owner Sales Summary Scheduler
+// Listen to POS Settings EOD Schedule in RTDB (Single Source of Truth)
+function watchEodSettingsAndTestTriggers() {
+  const settingsRef = rtdb.ref(`outlets/${OUTLET_ID}/live/eod_settings`);
+  settingsRef.on("value", (snap) => {
+    const val = snap.val();
+    if (!val || typeof val !== "object") return;
+    const parsed = parseEodTime(val.time, eodConfig.hour, eodConfig.minute);
+    const phones = Array.isArray(val.phones) && val.phones.length > 0
+      ? val.phones.map((p) => String(p).replace(/\D/g, "")).filter(Boolean)
+      : [OWNER_PHONE, SECONDARY_OWNER_PHONE];
+    eodConfig = {
+      enabled: val.enabled !== false,
+      time: parsed.time,
+      hour: parsed.hour,
+      minute: parsed.minute,
+      phones,
+      email: typeof val.email === "string" && val.email.trim() ? val.email.trim() : OWNER_EMAIL_REPORT_TO
+    };
+    console.log(`⏰ [EOD_SETTINGS] Synced from POS Settings: ${eodConfig.time} IST | Enabled: ${eodConfig.enabled} | Phones: ${eodConfig.phones.join(", ")}`);
+    void syncWaHealth();
+  });
+
+  const testRef = rtdb.ref(`outlets/${OUTLET_ID}/live/eod_test_requests`);
+  testRef.on("child_added", async (snap) => {
+    try {
+      const reqId = snap.key;
+      const data = snap.val() || {};
+      if (data.status !== "PENDING") return;
+      if (data.createdAt && Date.now() - Number(data.createdAt) > 10 * 60 * 1000) {
+        await testRef.child(reqId).update({ status: "EXPIRED" });
+        return;
+      }
+      if (!sock || waStatus !== "ACTIVE") {
+        await testRef.child(reqId).update({ status: "BOT_OFFLINE", error: "WhatsApp Bot not active" });
+        return;
+      }
+
+      const targetPhones = Array.isArray(data.phones) && data.phones.length > 0
+        ? data.phones
+        : eodConfig.phones;
+      const targetJids = targetPhones.map(normalizePhoneToJid).filter(Boolean);
+      const finalJids = targetJids.length > 0 ? targetJids : [OWNER_JID, SECONDARY_OWNER_JID];
+
+      const result = await generateAndSendOwnerDailyReport(finalJids, { isTest: true });
+      await testRef.child(reqId).update({
+        status: result.ok ? "SENT" : "FAILED",
+        sentJids: result.sentJids || [],
+        emailSent: Boolean(result.emailResult?.sent),
+        emailNote: result.emailResult?.reason || result.emailResult?.channel || "",
+        error: result.error || null,
+        completedAt: Date.now()
+      });
+      console.log(`🧪 [EOD_TEST] Request ${reqId} -> ${result.ok ? "SENT" : "FAILED"}`);
+    } catch (err) {
+      console.error("❌ [EOD_TEST] Error:", err?.message || err);
+      try {
+        await testRef.child(snap.key).update({ status: "FAILED", error: String(err?.message || err) });
+      } catch (_) {}
+    }
+  });
+  console.log(`⏰ [EOD_WATCHER] Listening on RTDB outlets/${OUTLET_ID}/live/eod_settings & eod_test_requests`);
+}
+
+// Dynamic Nightly EOD Report Scheduler (driven strictly by POS Settings via RTDB)
 setInterval(async () => {
-  if (waStatus !== "ACTIVE") return;
-  const nowIst = new Date(new Date().toLocaleString("en-US", { timeZone: "Asia/Kolkata" }));
-  const dateKey = nowIst.toISOString().slice(0, 10);
-  if (nowIst.getHours() === 23 && nowIst.getMinutes() === 45 && lastNightlyReportDateStr !== dateKey) {
+  if (waStatus !== "ACTIVE" || !eodConfig.enabled) return;
+  const nowIst = getIstNow();
+  const dateKey = getIstDateKey(nowIst);
+  if (nowIst.getHours() === eodConfig.hour && nowIst.getMinutes() === eodConfig.minute && lastNightlyReportDateStr !== dateKey) {
     lastNightlyReportDateStr = dateKey;
-    await generateAndSendOwnerDailyReport(OWNER_JID);
-    await generateAndSendOwnerDailyReport(SECONDARY_OWNER_JID);
+    const targetJids = eodConfig.phones.map(normalizePhoneToJid).filter(Boolean);
+    const finalJids = targetJids.length > 0 ? targetJids : [OWNER_JID, SECONDARY_OWNER_JID];
+    console.log(`📊 [NIGHTLY_EOD] Triggering scheduled ${eodConfig.time} IST report to ${finalJids.join(", ")}`);
+    await generateAndSendOwnerDailyReport(finalJids, { isTest: false });
   }
 }, 30000);
 
@@ -448,7 +639,7 @@ async function startWhatsAppBot() {
     if (connection === "open") {
       waStatus = "ACTIVE";
       latestQrString = null;
-      await logWaDiagnostic("INFO", "Service B WhatsApp Lifecycle + Auto-Review + Nightly Owner Report ACTIVE 24x7");
+      await logWaDiagnostic("INFO", "Service B WhatsApp D1 Ordering + Lifecycle + Dynamic EOD Report ACTIVE 24x7");
       await getOutletContext(true).catch(() => {});
     }
     if (connection === "close") {
@@ -502,7 +693,7 @@ async function startWhatsAppBot() {
 
         const isBotOwnReply =
           msg.key.fromMe &&
-          /^(✅|❌|🍳|🍽️|🛵|🌟|📊|🕒|📍)/.test(text);
+          /^(✅|❌|🍳|🍽️|🛵|🌟|📊|🕒|📍|🙏|🧾|⏳|🧪|🔐)/.test(text);
         if (isBotOwnReply) continue;
         if (msg.key.fromMe && !isSelfChat) continue;
 
@@ -512,22 +703,162 @@ async function startWhatsAppBot() {
         lastReplyAtByUser.set(normJid, now);
 
         const senderDigits = replyTarget.replace(/\D/g, "");
-        const isOwner = senderDigits.endsWith("9865226009") || isSelfChat;
+        const isOwner = senderDigits.endsWith("9865226009") || senderDigits.endsWith("9944630104") || isSelfChat;
 
-        // Owner-only on-demand Daily Report command ("report" / "sales")
+        // 1. Owner-only on-demand Daily Report command ("report" / "sales")
         if (isOwner && /^(report|sales|today|summary|ரிப்போர்ட்|கணக்கு)$/i.test(text)) {
-          await generateAndSendOwnerDailyReport(replyTarget);
+          await generateAndSendOwnerDailyReport([replyTarget], { skipEmail: true });
           continue;
         }
 
-        // Targeted Customer Q&A only for explicit Timings / Location / Delivery queries (no spam on casual chats)
         const ctx = await getOutletContext();
+
+        // 2. Greeting / Menu trigger -> Live D1 Menu
+        if (/^(hi|hello|hey|menu|vanakkam|வணக்கம்|மெனு|order|start)$/i.test(text)) {
+          userCartState.set(normJid, {
+            step: "SELECTING",
+            items: ctx.menu.slice(0, 35),
+            updatedAt: now
+          });
+          await sendHumanReply(replyTarget, formatLiveMenuMessage(ctx), normJid, msg);
+          continue;
+        }
+
+        // 3. Order Selection Step (e.g. "1x2, 3x1" or "1*2")
+        const orderPairs = text.match(/\d+\s*[xX*]\s*\d+/g);
+        if (orderPairs && orderPairs.length > 0) {
+          const existingSession = userCartState.get(normJid);
+          const menuSource = (existingSession && existingSession.items && existingSession.items.length > 0)
+            ? existingSession.items
+            : ctx.menu.slice(0, 35);
+
+          const selectedItems = [];
+          let total = 0;
+          for (const pair of orderPairs) {
+            const [numStr, qtyStr] = pair.toLowerCase().split(/[x*]/);
+            const item = menuSource[parseInt(numStr.trim(), 10) - 1];
+            const qty = parseInt(qtyStr.trim(), 10);
+            if (item && qty > 0 && qty <= 50) {
+              const price = Number(item.price || 0);
+              selectedItems.push({
+                id: item.id || `item_${numStr.trim()}`,
+                name: item.name || "Item",
+                tamilName: item.tamilName || item.name || "Item",
+                price,
+                quantity: qty
+              });
+              total += price * qty;
+            }
+          }
+
+          if (selectedItems.length > 0) {
+            userCartState.set(normJid, {
+              step: "ORDER_TYPE",
+              orderItems: selectedItems,
+              total,
+              customerName: msg.pushName || `WA ${senderDigits.slice(-4)}`,
+              updatedAt: now
+            });
+            const summary = selectedItems
+              .map(i => `• ${i.tamilName || i.name} × ${i.quantity} = ₹${i.price * i.quantity}`)
+              .join("\n");
+            await sendHumanReply(
+              replyTarget,
+              `🧾 *உங்கள் ஆர்டர் விவரம்:*\n${summary}\n\n💰 *மொத்த தொகை: ₹${total}*\n\n` +
+              `உறுதி செய்ய எண் அனுப்பவும்:\n*1* — Self Pickup (நேரில் பெற்றுக்கொள்ள)\n*2* — Home Delivery (வீட்டிற்கு டெலிவரி)`,
+              normJid,
+              msg
+            );
+            continue;
+          }
+        }
+
+        // 4. Order Type Confirmation Step ("1" or "2") -> Save to Cloudflare D1
+        const activeSession = userCartState.get(normJid);
+        if (
+          activeSession &&
+          activeSession.step === "ORDER_TYPE" &&
+          now - activeSession.updatedAt < CART_STATE_TTL_MS &&
+          (text === "1" || text === "2")
+        ) {
+          const orderType = text === "1" ? "PICKUP" : "DELIVERY";
+          const orderId = `wa_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`;
+          const orderNumber = `WA-${Math.floor(1000 + Math.random() * 9000)}`;
+          const todayStr = getIstDateKey();
+
+          const newOrder = {
+            id: orderId,
+            orderNumber,
+            dateKey: todayStr,
+            source: "WHATSAPP",
+            orderSource: "whatsapp",
+            orderChannel: "online",
+            orderType,
+            customerName: activeSession.customerName || `WA ${senderDigits.slice(-4)}`,
+            customerPhone: senderDigits.slice(-10) || senderDigits,
+            customerWhatsappId: replyTarget,
+            items: activeSession.orderItems,
+            subtotal: activeSession.total,
+            total: activeSession.total,
+            status: "PENDING_RESTAURANT_CONFIRMATION",
+            paymentStatus: "PENDING",
+            paymentMethod: "Online",
+            kotPrinted: false,
+            createdAtMs: now,
+            updatedAtMs: now
+          };
+
+          const cfRes = await fetch(`${CF_WORKER_BASE_URL}/api/orders?outletId=${encodeURIComponent(OUTLET_ID)}`, {
+            method: "POST",
+            headers: { "Content-Type": "application/json", "X-Outlet-Id": OUTLET_ID },
+            body: JSON.stringify({ order: newOrder })
+          });
+
+          if (cfRes.ok) {
+            userCartState.delete(normJid);
+            try {
+              await rtdb.ref(`outlets/${OUTLET_ID}/live/whatsapp_order_signals/${orderId}`).set({
+                orderId,
+                orderNumber,
+                customerName: newOrder.customerName,
+                customerPhone: newOrder.customerPhone,
+                orderType,
+                total: newOrder.total,
+                createdAtMs: now
+              });
+            } catch (_) {}
+
+            await sendHumanReply(
+              replyTarget,
+              `⏳ *ஆர்டர் பெறப்பட்டது (#${orderNumber})!*\n` +
+              `📦 வகை: *${orderType === "PICKUP" ? "Self Pickup" : "Home Delivery"}*\n` +
+              `💰 மொத்தம்: *₹${activeSession.total}*\n\n` +
+              `🔔 ஹோட்டல் உங்கள் ஆர்டரை உறுதி செய்ததும் *Payment Link* உடனே அனுப்பப்படும். நன்றி!`,
+              normJid,
+              msg
+            );
+          } else {
+            await sendHumanReply(
+              replyTarget,
+              `⚠️ மன்னிக்கவும், ஆர்டர் பதிவில் சிறிய தடங்கல். ஆன்லைனில் உடனே ஆர்டர் செய்ய:\n👉 ${STOREFRONT_SHOP_URL}`,
+              normJid,
+              msg
+            );
+          }
+          continue;
+        }
+
+        // 5. Targeted Customer Q&A (Timings / Address / Delivery)
         if (/^(timing|timings|open time|closing time|நேரம்|எத்தனை மணி)$/i.test(text)) {
           await sendHumanReply(replyTarget, `🕒 *${ctx.hotelName} - கடை நேரம்:*\n${ctx.timings}`, normJid, msg);
           continue;
         }
         if (/^(address|location|முகவரி|லொகேஷன்)$/i.test(text)) {
           await sendHumanReply(replyTarget, `📍 *${ctx.hotelName} முகவரி:*\n${ctx.address}`, normJid, msg);
+          continue;
+        }
+        if (/^(delivery|டெலிவரி)$/i.test(text)) {
+          await sendHumanReply(replyTarget, `🛵 *${ctx.hotelName} டெலிவரி விவரம்:*\n${ctx.deliveryInfo}`, normJid, msg);
           continue;
         }
       } catch (err) {
@@ -538,20 +869,25 @@ async function startWhatsAppBot() {
 }
 
 function watchOnlineAndWhatsappOrderLifecycle() {
-  let lastCheckedMs = Date.now() - 10 * 60 * 1000;
+  let lastCheckedMs = Date.now() - 5 * 60 * 1000;
   const pollCfLifecycle = async () => {
     try {
-      const res = await fetch(`${CF_WORKER_BASE_URL}/api/orders?outletId=${encodeURIComponent(OUTLET_ID)}&sinceMs=${lastCheckedMs}`);
+      const pollStartedMs = Date.now();
+      const res = await fetch(
+        `${CF_WORKER_BASE_URL}/api/orders?outletId=${encodeURIComponent(OUTLET_ID)}&sinceMs=${lastCheckedMs}`,
+        { headers: { "X-Outlet-Id": OUTLET_ID } }
+      );
       if (!res.ok) return;
       const json = await res.json();
       const rows = Array.isArray(json.orders) ? json.orders : [];
+      let maxSeenMs = lastCheckedMs;
       for (const ord of rows) {
+        const updMs = Number(ord.updatedAtMs || ord.updatedAt || 0);
+        if (updMs > maxSeenMs) maxSeenMs = updMs;
         const src = String(ord.source || ord.orderSource || "").toUpperCase();
         if (src !== "WHATSAPP" && src !== "ONLINE_STORE") continue;
         const oid = String(ord.id || ord.orderId || "");
         if (!oid) continue;
-        const updMs = Number(ord.updatedAtMs || Date.now());
-        if (updMs > lastCheckedMs) lastCheckedMs = updMs;
         const syntheticSnap = {
           id: oid,
           data: () => ord,
@@ -559,7 +895,7 @@ function watchOnlineAndWhatsappOrderLifecycle() {
             update: async (patch) => {
               await fetch(`${CF_WORKER_BASE_URL}/api/orders?outletId=${encodeURIComponent(OUTLET_ID)}`, {
                 method: "POST",
-                headers: { "Content-Type": "application/json" },
+                headers: { "Content-Type": "application/json", "X-Outlet-Id": OUTLET_ID },
                 body: JSON.stringify({ order: { ...ord, ...patch, id: oid } }),
               }).catch(() => {});
             },
@@ -567,13 +903,14 @@ function watchOnlineAndWhatsappOrderLifecycle() {
         };
         await processOrderLifecycleDoc(syntheticSnap);
       }
+      // Advance cursor strictly so we NEVER re-read the same 200+ rows repeatedly
+      lastCheckedMs = Math.max(maxSeenMs, pollStartedMs - 2000);
     } catch (_) {}
   };
   void pollCfLifecycle();
-  setInterval(pollCfLifecycle, 15000);
-  console.log("☁️ [CF-D1 LIFECYCLE WATCHER] Polling Cloudflare D1 every 15s (0 Firestore reads)");
+  setInterval(pollCfLifecycle, 30000);
+  console.log("☁️ [CF-D1 LIFECYCLE WATCHER] Polling Cloudflare D1 every 30s with advancing cursor (0 Firestore reads)");
 }
-
 
 function watchAdminWhatsappOtpRequests() {
   const otpRef = rtdb.ref(`outlets/${OUTLET_ID}/live/admin_otp_requests`);
@@ -607,14 +944,11 @@ function watchAdminWhatsappOtpRequests() {
 
       try {
         const lookup = await sock.onWhatsApp(targetPhone);
-        console.log("🔎 [ADMIN_WA_OTP] onWhatsApp lookup:", JSON.stringify(lookup));
         if (Array.isArray(lookup) && lookup[0]?.exists) {
           if (lookup[0]?.lid) addCandidate(lookup[0].lid);
           if (lookup[0]?.jid) addCandidate(lookup[0].jid);
         }
-      } catch (e) {
-        console.log("⚠️ [ADMIN_WA_OTP] onWhatsApp lookup err:", e?.message || e);
-      }
+      } catch (_) {}
 
       try {
         if (sock?.signalRepository?.lidMapping?.getLIDForPN) {
@@ -643,7 +977,6 @@ function watchAdminWhatsappOtpRequests() {
           break;
         } catch (e) {
           const detail = e?.output?.payload?.error || e?.data?.attrs?.code || e?.message || String(e);
-          console.error(`⚠️ [ADMIN_WA_OTP] Attempt failed for ${targetJid}:`, detail);
           attemptErrors.push(`${targetJid}: ${detail}`);
         }
       }
@@ -672,5 +1005,6 @@ function watchAdminWhatsappOtpRequests() {
 }
 
 startWhatsAppBot();
+watchEodSettingsAndTestTriggers();
 watchOnlineAndWhatsappOrderLifecycle();
 watchAdminWhatsappOtpRequests();

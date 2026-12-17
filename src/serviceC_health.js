@@ -1,6 +1,6 @@
 const os = require("os");
 const fs = require("fs");
-const { db, rtdb, admin, OUTLET_ID } = require("./firebase");
+const { rtdb, OUTLET_ID } = require("./firebase");
 
 async function reportHealth() {
   try {
@@ -13,40 +13,20 @@ async function reportHealth() {
     const nowMs = Date.now();
     const waStatus = hasWhatsapp ? "ACTIVE" : "NEEDS_QR";
 
-    await rtdb.ref(`outlets/${OUTLET_ID}/live/bridge_health`).set({
+    await rtdb.ref(`outlets/${OUTLET_ID}/live/bridge_health`).update({
       status: "ONLINE",
       ramUsedPercent: usedMemPct,
       cpuLoad1m: Number(loadAvg),
       uptimeHours: Number(uptimeHours),
       whatsappBot: waStatus,
       whatsappBotStatus: waStatus,
-      services: { whatsappBot: waStatus },
+      "services/whatsappBot": waStatus,
       lastSeenMs: nowMs,
       lastHeartbeatMs: nowMs,
       updatedAt: new Date(nowMs).toISOString()
     });
 
-    if (!global.__fsQuotaBlockedUntil || Date.now() > global.__fsQuotaBlockedUntil) {
-      try {
-        await db.collection("outlets").doc(OUTLET_ID).collection("settings").doc("cloud_bridge_health").set({
-          status: "ONLINE",
-          ramUsedPercent: usedMemPct,
-          cpuLoad1m: Number(loadAvg),
-          uptimeHours: Number(uptimeHours),
-          whatsappBot: waStatus,
-          whatsappBotStatus: waStatus,
-          services: { whatsappBot: waStatus },
-          lastHeartbeat: admin.firestore.FieldValue.serverTimestamp()
-        }, { merge: true });
-      } catch (fsErr) {
-        const msg = String(fsErr && fsErr.message || fsErr || "");
-        if (msg.includes("Quota limit exceeded") || msg.includes("RESOURCE_EXHAUSTED")) {
-          global.__fsQuotaBlockedUntil = Date.now() + 15 * 60 * 1000;
-        }
-      }
-    }
-
-    console.log(`💓 Health Synced | RAM: ${usedMemPct}% | WA: ${waStatus}`);
+    console.log(`💓 Health Synced (RTDB only, 0 Firestore) | RAM: ${usedMemPct}% | WA: ${waStatus}`);
   } catch (e) {
     console.error("⚠️ RTDB Health error:", e.message);
   }

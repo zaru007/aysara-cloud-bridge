@@ -1,6 +1,6 @@
 const fs = require("fs");
 const path = require("path");
-const { db, admin, OUTLET_ID } = require("./firebase");
+const { rtdb, OUTLET_ID } = require("./firebase");
 
 const TUNNEL_ERR_LOG = "/home/ubuntu/.pm2/logs/aysara-mcp-tunnel-error.log";
 const TUNNEL_OUT_LOG = "/home/ubuntu/.pm2/logs/aysara-mcp-tunnel-out.log";
@@ -31,12 +31,12 @@ async function syncTunnelUrl() {
   lastSyncedUrl = url;
 
   try {
-    await db.collection("outlets").doc(OUTLET_ID).collection("settings").doc("cloud_bridge_health").set({
+    await rtdb.ref(`outlets/${OUTLET_ID}/live/bridge_health`).update({
       mcpTunnelUrl: mcpEndpoint,
       mcpBaseUrl: url,
-      mcpUpdatedAt: admin.firestore.FieldValue.serverTimestamp()
-    }, { merge: true });
-    console.log(`🔗 Synced MCP Tunnel URL to Firestore: ${mcpEndpoint}`);
+      mcpUpdatedAtMs: Date.now()
+    });
+    console.log(`🔗 Synced MCP Tunnel URL to RTDB (0 Firestore): ${mcpEndpoint}`);
   } catch (e) {
     console.error("⚠️ Firestore tunnel URL sync error:", e.message);
   }
