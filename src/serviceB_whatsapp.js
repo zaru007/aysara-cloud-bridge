@@ -682,7 +682,7 @@ async function startWhatsAppBot() {
         }
 
         const altJid = msg.key.remoteJidAlt || msg.key.participant || null;
-        const replyTarget = altJid && altJid.endsWith("@s.whatsapp.net") ? jidNormalizedUser(altJid) : normJid;
+        const replyTarget = altJid && (altJid.endsWith("@s.whatsapp.net") || altJid.endsWith("@lid")) ? jidNormalizedUser(altJid) : normJid;
 
         const text = (
           msg.message.conversation ||
